@@ -1,27 +1,32 @@
-"""[Part B — F2] 카카오 로컬(장소→좌표) 및 모빌리티/대중교통 이동시간 조회 서비스.
+"""[Part B — F2] 카카오 로컬/모빌리티 + ODsay 대중교통 상세 경로 + 카카오맵 링크 서비스.
 
 JSON(Event) 스키마와 완전히 독립된 순수 위치/이동시간 엔진입니다.
 
 설계 원칙:
-1. 100% 재현성: SQLite 영구 캐시(`TRAVEL_CACHE_PATH`) + `future/directions`(출발시각 기준)
-   + 거리 기반 결정론적 공식으로 동일 입력 재실행 시 항상 같은 정수(분)를 반환합니다.
-2. 캐시 오염 방지: 캐시 키에 `api_mode`("kakao" | "fallback")를 포함해,
-   키 없이 테스트한 Fallback 결과가 나중에 실 API 키 입력 후 덮어쓰이지 않도록 분리합니다.
-3. 무장애 Fallback: API 키 미설정, 타임아웃, 쿼터 초과, 과거 시각 등 어떤 예외 상황에서도
-   예외로 중단되지 않고 결정론적 내장 좌표·거리 공식으로 안전하게 결과를 반환합니다.
+1. 100% 재현성:
+   - 지오코딩·택시(도로거리): SQLite 영구 캐시 + 카카오 모빌리티 `future/directions`(출발시각 기준)
+     + Haversine 결정론적 Fallback
+   - 대중교통 상세 경로: ODsay LAB `searchPubTransPathT` 연동 + 최적 경로 결정론적 정렬
+     `(totalTime, transfer_count, totalWalk, payment)` + 단기 메모리 TTL 캐시(약관 준수: 영구 DB 미저장)
+     + 장애/키 미설정 시 거리·환승 공식 Fallback
+2. 캐시 오염 방지: SQLite 캐시 키에 `api_mode`("kakao" | "fallback")를 포함하여
+   키 없이 테스트한 Fallback 결과가 실 API 키 입력 후 캐시를 오염시키지 않도록 분리합니다.
+3. 원클릭 길찾기 링크: 모든 `TravelEstimate`에 `kakao_map_url`을 자동 첨부합니다.
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import re
 import sqlite3
+import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from math import asin, cos, radians, sin, sqrt
 from pathlib import Path
 from threading import Lock
 from typing import Any, Optional
+from urllib.parse import quote, unquote
 
 import httpx
 
@@ -32,9 +37,17 @@ from config import (
     KAKAO_MOBILITY_LIVE_URL,
     KST,
     MAP_API_TIMEOUT_SECONDS,
+    ODSAY_MEMORY_CACHE_TTL_SECONDS,
+    ODSAY_TRANSIT_URL,
     get_settings,
 )
-from models.schemas import Coordinates, TravelEstimate, TravelSource
+from models.schemas import (
+    Coordinates,
+    TransitSource,
+    TransitStep,
+    TravelEstimate,
+    TravelSource,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -77,8 +90,9 @@ TAXI_PER_KM_FARE_KRW: int = 1050
 # 카카오 모빌리티 future/directions 예측 가능 최대 일수 (보수적 상한)
 FUTURE_DIRECTIONS_MAX_DAYS: int = 60
 
-# 같은 건물/캠퍼스 간주 거리(km)
+# 같은 건물/캠퍼스 간주 거리(km) 및 도보 단거리 임계(km)
 SAME_VENUE_DISTANCE_KM: float = 0.15
+WALK_ONLY_DISTANCE_KM: float = 0.75
 
 
 def _normalize_query(query: str) -> str:
@@ -118,10 +132,26 @@ def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     return round(2 * earth_radius_km * asin(sqrt(a)), 3)
 
 
-def compute_deterministic_transit_minutes(road_distance_km: float) -> int:
-    """수도권 대중교통 소요시간(분) 결정론적 공식.
+def build_kakao_map_route_url(
+    origin_name: str,
+    origin_coord: Coordinates,
+    dest_name: str,
+    dest_coord: Coordinates,
+) -> str:
+    """카카오맵 원클릭 길찾기 바로가기 URL 생성 (API 키 불필요, 100% 결정론적)."""
+    clean_origin = re.sub(r"[/,]+", " ", _normalize_query(origin_name)).strip() or "출발지"
+    clean_dest = re.sub(r"[/,]+", " ", _normalize_query(dest_name)).strip() or "도착지"
+    return (
+        f"https://map.kakao.com/link/from/{quote(clean_origin, safe='')},"
+        f"{origin_coord.lat:.6f},{origin_coord.lng:.6f}"
+        f"/to/{quote(clean_dest, safe='')},"
+        f"{dest_coord.lat:.6f},{dest_coord.lng:.6f}"
+    )
 
-    - 도보/대기/환승 오버헤드를 반영해 수도권 평균 이동시간과 근접하게 산출합니다.
+
+def compute_deterministic_transit_minutes(road_distance_km: float) -> int:
+    """수도권 대중교통 소요시간(분) 결정론적 공식 (ODsay 미설정/장애 시 Fallback).
+
     - 같은 장소(<= 0.15km): 0분
     - 단거리 도보(<= 0.8km): 약 4.5 km/h 기준
     - 도시 대중교통(> 0.8km): 기본 도보·대기(12분) + 환승 계수(5km 이상 +5분) + 2.25분/km
@@ -146,9 +176,149 @@ def compute_fallback_taxi(road_distance_km: float) -> tuple[int, int]:
     taxi_minutes = max(5, int(round(4.0 + road_distance_km * 2.2)))
     extra_km = max(0.0, road_distance_km - TAXI_BASE_DISTANCE_KM)
     fare_raw = TAXI_BASE_FARE_KRW + extra_km * TAXI_PER_KM_FARE_KRW
-    # 100원 단위 반올림
     taxi_fare_krw = int(round(fare_raw / 100.0) * 100)
     return taxi_minutes, taxi_fare_krw
+
+
+def format_transit_route_summary(steps: list[TransitStep]) -> str:
+    """`TransitStep` 목록을 읽기 쉬운 한 줄 한국어 경로 안내로 포맷팅."""
+    parts: list[str] = []
+    for step in steps:
+        if step.mode == "walk":
+            if step.duration_minutes <= 0 and step.distance_m <= 0:
+                continue
+            if step.distance_m > 0:
+                parts.append(f"도보 {step.duration_minutes}분({step.distance_m}m)")
+            else:
+                parts.append(f"도보 {step.duration_minutes}분")
+        elif step.mode in ("subway", "bus"):
+            line = step.line_name or ("지하철" if step.mode == "subway" else "버스")
+            station_span = ""
+            if step.start_name and step.end_name:
+                station_span = f" {step.start_name}→{step.end_name}"
+            meta_items: list[str] = []
+            if step.station_count is not None and step.station_count > 0:
+                meta_items.append(f"{step.station_count}정거장")
+            if step.duration_minutes > 0:
+                meta_items.append(f"{step.duration_minutes}분")
+            meta = f"({', '.join(meta_items)})" if meta_items else ""
+            parts.append(f"{line}{station_span}{meta}")
+        else:
+            parts.append(f"이동 {step.duration_minutes}분")
+    return " → ".join(parts)
+
+
+@dataclass(frozen=True)
+class _TransitDetailResult:
+    transit_minutes: int
+    transit_fare_krw: Optional[int]
+    transfer_count: Optional[int]
+    total_walk_minutes: Optional[int]
+    transit_steps: list[TransitStep]
+    transit_route_summary: str
+    transit_source: TransitSource
+
+
+def parse_odsay_best_path(payload: dict[str, Any]) -> Optional[_TransitDetailResult]:
+    """ODsay `searchPubTransPathT` JSON 응답에서 최적 경로 1건을 결정론적으로 파싱."""
+    if not payload or payload.get("error"):
+        return None
+    paths = (payload.get("result") or {}).get("path") or []
+    if not paths:
+        return None
+
+    def _sort_key(path: dict[str, Any]) -> tuple[int, int, int, int]:
+        info = path.get("info") or {}
+        total_time = int(info.get("totalTime", 9999))
+        bus_cnt = int(info.get("busTransitCount", 0))
+        sub_cnt = int(info.get("subwayTransitCount", 0))
+        transfers = max(0, bus_cnt + sub_cnt - 1)
+        total_walk = int(info.get("totalWalk", 99999))
+        payment = int(info.get("payment", 99999))
+        return (total_time, transfers, total_walk, payment)
+
+    best = min(paths, key=_sort_key)
+    info = best.get("info") or {}
+    total_time = int(info.get("totalTime", 0))
+    if total_time <= 0:
+        return None
+
+    payment = info.get("payment")
+    fare_krw = int(payment) if payment is not None else None
+    bus_cnt = int(info.get("busTransitCount", 0))
+    sub_cnt = int(info.get("subwayTransitCount", 0))
+    transfer_count = max(0, bus_cnt + sub_cnt - 1)
+
+    steps: list[TransitStep] = []
+    total_walk_minutes = 0
+
+    for sp in best.get("subPath") or []:
+        t_type = int(sp.get("trafficType", 0))
+        sec_time = max(0, int(sp.get("sectionTime", 0)))
+        dist_m = max(0, int(sp.get("distance", 0)))
+
+        if t_type == 3:  # 도보
+            if sec_time == 0 and dist_m == 0:
+                continue
+            total_walk_minutes += sec_time
+            steps.append(
+                TransitStep(
+                    mode="walk",
+                    distance_m=dist_m,
+                    duration_minutes=sec_time,
+                )
+            )
+        elif t_type == 1:  # 지하철
+            lanes = sp.get("lane") or []
+            line_name = (lanes[0].get("name") if lanes else None) or "지하철"
+            steps.append(
+                TransitStep(
+                    mode="subway",
+                    line_name=str(line_name),
+                    start_name=sp.get("startName"),
+                    end_name=sp.get("endName"),
+                    station_count=int(sp.get("stationCount", 0)),
+                    distance_m=dist_m,
+                    duration_minutes=sec_time,
+                )
+            )
+        elif t_type == 2:  # 버스
+            lanes = sp.get("lane") or []
+            bus_nos = [str(lane["busNo"]) for lane in lanes if lane.get("busNo")]
+            if bus_nos:
+                line_name = "·".join(bus_nos[:2]) + "번 버스"
+            else:
+                line_name = "버스"
+            steps.append(
+                TransitStep(
+                    mode="bus",
+                    line_name=line_name,
+                    start_name=sp.get("startName"),
+                    end_name=sp.get("endName"),
+                    station_count=int(sp.get("stationCount", 0)),
+                    distance_m=dist_m,
+                    duration_minutes=sec_time,
+                )
+            )
+        else:
+            steps.append(
+                TransitStep(
+                    mode="other",
+                    distance_m=dist_m,
+                    duration_minutes=sec_time,
+                )
+            )
+
+    summary = format_transit_route_summary(steps)
+    return _TransitDetailResult(
+        transit_minutes=total_time,
+        transit_fare_krw=fare_krw,
+        transfer_count=transfer_count,
+        total_walk_minutes=total_walk_minutes,
+        transit_steps=steps,
+        transit_route_summary=summary,
+        transit_source="odsay",
+    )
 
 
 def _lookup_builtin_landmark(query: str) -> Optional[Coordinates]:
@@ -157,7 +327,6 @@ def _lookup_builtin_landmark(query: str) -> Optional[Coordinates]:
     if not normalized:
         return None
 
-    # 1) 정확 일치
     if normalized in BUILTIN_LANDMARKS:
         lat, lng, addr = BUILTIN_LANDMARKS[normalized]
         return Coordinates(
@@ -168,7 +337,6 @@ def _lookup_builtin_landmark(query: str) -> Optional[Coordinates]:
             source="builtin_fallback",
         )
 
-    # 2) 괄호 제거 후 정확 일치
     stripped = _strip_parentheses(normalized)
     if stripped in BUILTIN_LANDMARKS:
         lat, lng, addr = BUILTIN_LANDMARKS[stripped]
@@ -180,7 +348,6 @@ def _lookup_builtin_landmark(query: str) -> Optional[Coordinates]:
             source="builtin_fallback",
         )
 
-    # 3) 긴 키 우선 부분 일치 (결정론적 매칭을 위해 키 길이 내림차순 → 사전순 정렬)
     for key in sorted(BUILTIN_LANDMARKS.keys(), key=lambda k: (-len(k), k)):
         if key in normalized or normalized in key:
             lat, lng, addr = BUILTIN_LANDMARKS[key]
@@ -196,10 +363,10 @@ def _lookup_builtin_landmark(query: str) -> Optional[Coordinates]:
 
 
 # =============================================================================
-# SQLite 결정론적 영구 캐시
+# SQLite 캐시 (카카오 지오코딩 + 택시/도로거리) & 단기 메모리 TTL 캐시 (ODsay)
 # =============================================================================
 class TravelCache:
-    """지오코딩 및 이동시간 결과를 저장하는 스레드 안전 SQLite 캐시."""
+    """지오코딩 및 택시/거리 결과를 저장하는 스레드 안전 SQLite 캐시."""
 
     def __init__(self, db_path: str | Path) -> None:
         self._db_path = str(db_path)
@@ -321,16 +488,55 @@ class TravelCache:
             self._memory_conn = None
 
 
+class _OdsayMemoryCache:
+    """ODsay 약관 준수용 단기 메모리 TTL 캐시 (디스크/SQLite 미저장)."""
+
+    def __init__(self, ttl_seconds: int = ODSAY_MEMORY_CACHE_TTL_SECONDS) -> None:
+        self._ttl = ttl_seconds
+        self._lock = Lock()
+        self._items: dict[str, tuple[float, _TransitDetailResult]] = {}
+
+    def get(self, key: str) -> Optional[_TransitDetailResult]:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._items.get(key)
+            if entry is None:
+                return None
+            expires_at, value = entry
+            if now >= expires_at:
+                self._items.pop(key, None)
+                return None
+            return _TransitDetailResult(
+                transit_minutes=value.transit_minutes,
+                transit_fare_krw=value.transit_fare_krw,
+                transfer_count=value.transfer_count,
+                total_walk_minutes=value.total_walk_minutes,
+                transit_steps=[s.model_copy(deep=True) for s in value.transit_steps],
+                transit_route_summary=value.transit_route_summary,
+                transit_source="memory_cache",
+            )
+
+    def set(self, key: str, value: _TransitDetailResult) -> None:
+        with self._lock:
+            self._items[key] = (time.monotonic() + self._ttl, value)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+
+
 # =============================================================================
 # 메인 지도/이동시간 서비스
 # =============================================================================
 class MapService:
-    """카카오 로컬/모빌리티 REST API + SQLite 캐시 + 결정론적 Fallback 클라이언트."""
+    """카카오 로컬/모빌리티 + ODsay 대중교통 + 캐시 + 결정론적 Fallback 클라이언트."""
 
     def __init__(
         self,
         *,
         api_key: Optional[str] = None,
+        odsay_api_key: Optional[str] = None,
+        odsay_referer: Optional[str] = None,
         cache: Optional[TravelCache] = None,
         http_client: Optional[httpx.Client] = None,
         timeout_seconds: float = MAP_API_TIMEOUT_SECONDS,
@@ -339,7 +545,16 @@ class MapService:
         self.api_key: str = (
             api_key.strip() if api_key is not None else settings.kakao_rest_api_key.strip()
         )
+        raw_odsay = (
+            odsay_api_key.strip() if odsay_api_key is not None else settings.odsay_api_key.strip()
+        )
+        # 이미 URL-인코딩된 키(%2B 등)를 복사해 넣어도 이중 인코딩되지 않도록 정규화
+        self.odsay_api_key: str = unquote(raw_odsay) if raw_odsay else ""
+        self.odsay_referer: str = (
+            odsay_referer.strip() if odsay_referer is not None else settings.odsay_referer.strip()
+        )
         self.cache: TravelCache = cache or TravelCache(settings.travel_cache_path)
+        self._odsay_cache = _OdsayMemoryCache()
         self._external_client = http_client
         self._timeout = timeout_seconds
 
@@ -347,29 +562,36 @@ class MapService:
     def _api_mode(self) -> str:
         return "kakao" if self.api_key else "fallback"
 
-    def _auth_headers(self) -> dict[str, str]:
+    def _kakao_headers(self) -> dict[str, str]:
         return {
             "Authorization": f"KakaoAK {self.api_key}",
             "Content-Type": "application/json",
         }
 
-    def _request_json(self, url: str, params: dict[str, Any]) -> Optional[dict[str, Any]]:
+    def _request_json(
+        self,
+        url: str,
+        params: dict[str, Any],
+        *,
+        headers: Optional[dict[str, str]] = None,
+    ) -> Optional[dict[str, Any]]:
         """단일 HTTP GET JSON 요청 실행 (오류 시 예외 전파 대신 None 반환)."""
+        req_headers = headers if headers is not None else self._kakao_headers()
         try:
             if self._external_client is not None:
                 resp = self._external_client.get(
                     url,
                     params=params,
-                    headers=self._auth_headers(),
+                    headers=req_headers,
                     timeout=self._timeout,
                 )
             else:
                 with httpx.Client(timeout=self._timeout) as client:
-                    resp = client.get(url, params=params, headers=self._auth_headers())
+                    resp = client.get(url, params=params, headers=req_headers)
 
             if resp.status_code != 200:
                 logger.warning(
-                    "Kakao API HTTP %s for %s: %s",
+                    "External API HTTP %s for %s: %s",
                     resp.status_code,
                     url,
                     resp.text[:200],
@@ -377,7 +599,7 @@ class MapService:
                 return None
             return resp.json()
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Kakao API request failed for %s: %s", url, exc)
+            logger.warning("External API request failed for %s: %s", url, exc)
             return None
 
     def _kakao_local_geocode(self, query: str) -> Optional[Coordinates]:
@@ -452,14 +674,10 @@ class MapService:
             if cached is not None:
                 return cached
 
-        # 1) 카카오 로컬 API 우선 시도
         coord = self._kakao_local_geocode(normalized)
-
-        # 2) 실패/미설정 시 내장 랜드마크 사전 Fallback
         if coord is None:
             coord = _lookup_builtin_landmark(normalized)
 
-        # 3) 내장 사전에도 없으면 강남역 중심 좌표 대신 명시적 오류 대신 명확한 예외 발생
         if coord is None:
             raise ValueError(
                 f"장소 좌표를 찾을 수 없습니다: '{query}'. "
@@ -476,11 +694,7 @@ class MapService:
         dest_coord: Coordinates,
         departure_time: datetime,
     ) -> Optional[tuple[float, int, Optional[int], TravelSource]]:
-        """카카오 모빌리티 길찾기 API로 도로거리(km), 소요시간(분), 택시요금(원), 출처 반환.
-
-        미래 시각(현재 +5분 ~ +60일)이면 `/v1/future/directions`를 우선 호출하고,
-        그 외 또는 실패 시 `/v1/directions`로 폴백합니다.
-        """
+        """카카오 모빌리티 길찾기 API로 도로거리(km), 소요시간(분), 택시요금(원), 출처 반환."""
         if not self.api_key:
             return None
 
@@ -547,6 +761,80 @@ class MapService:
 
         return None
 
+    def _fetch_odsay_transit(
+        self,
+        origin_coord: Coordinates,
+        dest_coord: Coordinates,
+        straight_km: float,
+        road_km: float,
+        *,
+        use_cache: bool = True,
+    ) -> _TransitDetailResult:
+        """ODsay 대중교통 상세 경로 조회 (700m 이내 도보 단축 + 단기 메모리 캐시 + 공식 Fallback)."""
+        # 도보 단거리(750m 이내)는 ODsay -98 오류를 방지하고 즉시 도보 단계로 처리
+        if straight_km <= WALK_ONLY_DISTANCE_KM:
+            walk_min = compute_deterministic_transit_minutes(road_km)
+            walk_m = int(round(road_km * 1000))
+            step = TransitStep(mode="walk", distance_m=walk_m, duration_minutes=walk_min)
+            return _TransitDetailResult(
+                transit_minutes=walk_min,
+                transit_fare_krw=0,
+                transfer_count=0,
+                total_walk_minutes=walk_min,
+                transit_steps=[step],
+                transit_route_summary=format_transit_route_summary([step]),
+                transit_source="formula_fallback",
+            )
+
+        if self.odsay_api_key:
+            mem_key = (
+                f"{origin_coord.lat:.4f},{origin_coord.lng:.4f}->"
+                f"{dest_coord.lat:.4f},{dest_coord.lng:.4f}"
+            )
+            if use_cache:
+                cached = self._odsay_cache.get(mem_key)
+                if cached is not None:
+                    return cached
+
+            headers: dict[str, str] = {"Accept": "application/json"}
+            if self.odsay_referer:
+                headers["Referer"] = self.odsay_referer
+
+            data = self._request_json(
+                ODSAY_TRANSIT_URL,
+                {
+                    "SX": f"{origin_coord.lng:.6f}",
+                    "SY": f"{origin_coord.lat:.6f}",
+                    "EX": f"{dest_coord.lng:.6f}",
+                    "EY": f"{dest_coord.lat:.6f}",
+                    "lang": 0,
+                    "apiKey": self.odsay_api_key,
+                },
+                headers=headers,
+            )
+            if data is not None:
+                parsed = parse_odsay_best_path(data)
+                if parsed is not None:
+                    if use_cache:
+                        self._odsay_cache.set(mem_key, parsed)
+                    return parsed
+                if data.get("error"):
+                    logger.warning("ODsay API error payload: %s", data.get("error"))
+
+        # ODsay 키 미설정 또는 API 실패 시 결정론적 거리 공식 Fallback
+        fallback_min = compute_deterministic_transit_minutes(road_km)
+        return _TransitDetailResult(
+            transit_minutes=fallback_min,
+            transit_fare_krw=None,
+            transfer_count=None,
+            total_walk_minutes=None,
+            transit_steps=[],
+            transit_route_summary=(
+                f"대중교통 예상 약 {fallback_min}분 (거리 기반 추정 · 상세 노선은 카카오맵 링크 확인)"
+            ),
+            transit_source="formula_fallback",
+        )
+
     def estimate_travel(
         self,
         origin: str,
@@ -556,29 +844,14 @@ class MapService:
         include_taxi: bool = False,
         use_cache: bool = True,
     ) -> TravelEstimate:
-        """출발지→도착지 이동시간(대중교통 및 선택적 택시)을 결정론적으로 산출."""
+        """출발지→도착지 이동시간(대중교통 상세 경로 + 택시 + 카카오맵 링크)을 결정론적으로 산출."""
         dep_kst = _normalize_kst(departure_time)
-        origin_coord = self.geocode_place(origin, use_cache=use_cache)
-        dest_coord = self.geocode_place(destination, use_cache=use_cache)
+        norm_origin = _normalize_query(origin)
+        norm_dest = _normalize_query(destination)
 
-        bucket = _departure_time_bucket(dep_kst)
-        cache_key = (
-            f"{self._api_mode}::"
-            f"{origin_coord.lat:.4f},{origin_coord.lng:.4f}->"
-            f"{dest_coord.lat:.4f},{dest_coord.lng:.4f}::"
-            f"{bucket}::taxi={int(include_taxi)}"
-        )
-
-        if use_cache:
-            cached = self.cache.get_travel(cache_key)
-            if cached is not None:
-                return cached.model_copy(
-                    update={
-                        "origin": _normalize_query(origin),
-                        "destination": _normalize_query(destination),
-                        "departure_time": dep_kst,
-                    }
-                )
+        origin_coord = self.geocode_place(norm_origin, use_cache=use_cache)
+        dest_coord = self.geocode_place(norm_dest, use_cache=use_cache)
+        kakao_map_url = build_kakao_map_route_url(norm_origin, origin_coord, norm_dest, dest_coord)
 
         straight_km = haversine_km(
             origin_coord.lat,
@@ -587,54 +860,101 @@ class MapService:
             dest_coord.lng,
         )
 
-        # 동일 장소(<150m) 단축 처리
+        # 동일 장소(<= 150m) 단축 처리
         if straight_km <= SAME_VENUE_DISTANCE_KM:
-            estimate = TravelEstimate(
-                origin=_normalize_query(origin),
-                destination=_normalize_query(destination),
+            return TravelEstimate(
+                origin=norm_origin,
+                destination=norm_dest,
                 origin_coord=origin_coord,
                 dest_coord=dest_coord,
                 distance_km=straight_km,
                 transit_minutes=0,
+                transit_fare_krw=0,
+                transfer_count=0,
+                total_walk_minutes=0,
+                transit_steps=[],
+                transit_route_summary="동일 장소(이동 불필요)",
+                transit_source="formula_fallback",
                 taxi_minutes=0 if include_taxi else None,
                 taxi_fare_krw=0 if include_taxi else None,
                 departure_time=dep_kst,
                 calculation_source="haversine_fallback",
+                kakao_map_url=kakao_map_url,
             )
+
+        # 1) 도로거리 + 택시 구간 (SQLite 캐시 활용)
+        bucket = _departure_time_bucket(dep_kst)
+        cache_key = (
+            f"{self._api_mode}::"
+            f"{origin_coord.lat:.4f},{origin_coord.lng:.4f}->"
+            f"{dest_coord.lat:.4f},{dest_coord.lng:.4f}::"
+            f"{bucket}::taxi={int(include_taxi)}"
+        )
+
+        cached_base = self.cache.get_travel(cache_key) if use_cache else None
+        if cached_base is not None:
+            road_km = cached_base.distance_km
+            taxi_minutes = cached_base.taxi_minutes
+            taxi_fare_krw = cached_base.taxi_fare_krw
+            calc_source: TravelSource = "cache"
+        else:
+            road_km = round(straight_km * ROAD_DETOUR_FACTOR, 2)
+            taxi_minutes = None
+            taxi_fare_krw = None
+            calc_source = "haversine_fallback"
+
+            if include_taxi:
+                api_result = self._kakao_mobility_taxi(origin_coord, dest_coord, dep_kst)
+                if api_result is not None:
+                    road_km, taxi_minutes, taxi_fare_krw, calc_source = api_result
+                else:
+                    taxi_minutes, taxi_fare_krw = compute_fallback_taxi(road_km)
+
             if use_cache:
-                self.cache.set_travel(cache_key, estimate)
-            return estimate
+                # SQLite에는 ODsay 원데이터를 저장하지 않고 카카오/폴백 기본 추정치만 저장
+                base_for_cache = TravelEstimate(
+                    origin=norm_origin,
+                    destination=norm_dest,
+                    origin_coord=origin_coord,
+                    dest_coord=dest_coord,
+                    distance_km=road_km,
+                    transit_minutes=compute_deterministic_transit_minutes(road_km),
+                    taxi_minutes=taxi_minutes,
+                    taxi_fare_krw=taxi_fare_krw,
+                    departure_time=dep_kst,
+                    calculation_source=calc_source,
+                    kakao_map_url=kakao_map_url,
+                )
+                self.cache.set_travel(cache_key, base_for_cache)
 
-        road_km = round(straight_km * ROAD_DETOUR_FACTOR, 2)
-        taxi_minutes: Optional[int] = None
-        taxi_fare_krw: Optional[int] = None
-        source: TravelSource = "haversine_fallback"
+        # 2) 대중교통 상세 경로 (ODsay 단기 메모리 캐시 또는 공식 Fallback)
+        transit = self._fetch_odsay_transit(
+            origin_coord,
+            dest_coord,
+            straight_km,
+            road_km,
+            use_cache=use_cache,
+        )
 
-        if include_taxi:
-            api_result = self._kakao_mobility_taxi(origin_coord, dest_coord, dep_kst)
-            if api_result is not None:
-                road_km, taxi_minutes, taxi_fare_krw, source = api_result
-            else:
-                taxi_minutes, taxi_fare_krw = compute_fallback_taxi(road_km)
-
-        transit_minutes = compute_deterministic_transit_minutes(road_km)
-
-        estimate = TravelEstimate(
-            origin=_normalize_query(origin),
-            destination=_normalize_query(destination),
+        return TravelEstimate(
+            origin=norm_origin,
+            destination=norm_dest,
             origin_coord=origin_coord,
             dest_coord=dest_coord,
             distance_km=road_km,
-            transit_minutes=transit_minutes,
+            transit_minutes=transit.transit_minutes,
+            transit_fare_krw=transit.transit_fare_krw,
+            transfer_count=transit.transfer_count,
+            total_walk_minutes=transit.total_walk_minutes,
+            transit_steps=transit.transit_steps,
+            transit_route_summary=transit.transit_route_summary,
+            transit_source=transit.transit_source,
             taxi_minutes=taxi_minutes,
             taxi_fare_krw=taxi_fare_krw,
             departure_time=dep_kst,
-            calculation_source=source,
+            calculation_source=calc_source,
+            kakao_map_url=kakao_map_url,
         )
-
-        if use_cache:
-            self.cache.set_travel(cache_key, estimate)
-        return estimate
 
 
 # =============================================================================
@@ -672,7 +992,7 @@ def estimate_travel(
     *,
     include_taxi: bool = False,
 ) -> TravelEstimate:
-    """출발지→도착지 이동시간(대중교통 및 선택적 택시)을 결정론적으로 산출."""
+    """출발지→도착지 이동시간(대중교통 상세 경로 및 선택적 택시)을 결정론적으로 산출."""
     return get_default_map_service().estimate_travel(
         origin,
         destination,

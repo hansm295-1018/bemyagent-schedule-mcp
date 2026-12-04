@@ -10,12 +10,15 @@ import httpx
 import pytest
 
 from config import KST
+from models.schemas import Coordinates
 from services.map_api import (
     MapService,
     TravelCache,
+    build_kakao_map_route_url,
     compute_deterministic_transit_minutes,
     compute_fallback_taxi,
     haversine_km,
+    parse_odsay_best_path,
 )
 
 
@@ -284,3 +287,176 @@ def test_map_api_ten_runs_identical_reproducibility() -> None:
         snapshots.append(json.dumps(est.model_dump(mode="json"), ensure_ascii=False, sort_keys=True))
 
     assert len(set(snapshots)) == 1
+
+
+def test_build_kakao_map_route_url_encodes_korean_and_delimiters() -> None:
+    """카카오맵 원클릭 길찾기 URL이 한글과 구분자(/, ,)를 안전하게 인코딩해야 한다."""
+    c1 = Coordinates(
+        lat=37.589387, lng=127.032362, normalized_address="안암로 145", source="builtin_fallback"
+    )
+    c2 = Coordinates(
+        lat=37.565784, lng=126.938572, normalized_address="연세로 50", source="builtin_fallback"
+    )
+    url = build_kakao_map_route_url("고려대/안암,정문", c1, "연세대 신촌", c2)
+    assert url.startswith("https://map.kakao.com/link/from/")
+    assert ",37.589387,127.032362/to/" in url
+    assert ",37.565784,126.938572" in url
+    # 원본 구분자 '/'가 인코딩 없이 경로를 깨뜨리지 않아야 함
+    assert url.count("/to/") == 1
+
+
+def test_parse_odsay_best_path_selects_optimal_and_formats_korean_summary() -> None:
+    """ODsay 다중 경로 중 최단/최소환승 경로를 결정론적으로 선택하고 한국어 단계 요약을 생성해야 한다."""
+    payload = {
+        "result": {
+            "path": [
+                {
+                    "info": {
+                        "totalTime": 52,
+                        "payment": 1500,
+                        "totalWalk": 900,
+                        "busTransitCount": 1,
+                        "subwayTransitCount": 1,
+                    },
+                    "subPath": [{"trafficType": 3, "sectionTime": 10, "distance": 600}],
+                },
+                {
+                    "info": {
+                        "totalTime": 44,
+                        "payment": 1400,
+                        "totalWalk": 780,
+                        "busTransitCount": 0,
+                        "subwayTransitCount": 2,
+                    },
+                    "subPath": [
+                        {"trafficType": 3, "sectionTime": 6, "distance": 380},
+                        {
+                            "trafficType": 1,
+                            "sectionTime": 18,
+                            "distance": 6200,
+                            "stationCount": 9,
+                            "startName": "안암",
+                            "endName": "합정",
+                            "lane": [{"name": "수도권 6호선"}],
+                        },
+                        {"trafficType": 3, "sectionTime": 0, "distance": 0},
+                        {
+                            "trafficType": 1,
+                            "sectionTime": 5,
+                            "distance": 1800,
+                            "stationCount": 2,
+                            "startName": "합정",
+                            "endName": "신촌",
+                            "lane": [{"name": "수도권 2호선"}],
+                        },
+                        {
+                            "trafficType": 2,
+                            "sectionTime": 7,
+                            "distance": 1200,
+                            "stationCount": 3,
+                            "startName": "신촌역",
+                            "endName": "연세대앞",
+                            "lane": [{"busNo": "272"}, {"busNo": "7011"}],
+                        },
+                        {"trafficType": 3, "sectionTime": 8, "distance": 400},
+                    ],
+                },
+            ]
+        }
+    }
+
+    parsed = parse_odsay_best_path(payload)
+    assert parsed is not None
+    assert parsed.transit_minutes == 44
+    assert parsed.transit_fare_krw == 1400
+    assert parsed.transfer_count == 1
+    assert parsed.total_walk_minutes == 14
+    assert len(parsed.transit_steps) == 5  # 0분/0m 도보는 자동 생략
+    assert "도보 6분(380m)" in parsed.transit_route_summary
+    assert "수도권 6호선 안암→합정(9정거장, 18분)" in parsed.transit_route_summary
+    assert "272·7011번 버스 신촌역→연세대앞(3정거장, 7분)" in parsed.transit_route_summary
+
+
+def test_odsay_integration_memory_cache_referer_and_fallback(tmp_path: Path) -> None:
+    """ODsay 실호출(Referer/unquote 처리), 메모리 캐시 적중, 오류 시 공식 Fallback을 검증한다."""
+    odsay_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal odsay_calls
+        if "odsay.com" in str(request.url):
+            odsay_calls += 1
+            assert request.headers.get("Referer") == "https://bemyagent.example.com"
+            # '%2B'로 들어온 키가 이중 인코딩되지 않고 '+'로 정상 디코딩되어 전달되어야 함
+            assert request.url.params.get("apiKey") == "abc+def/123="
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "path": [
+                            {
+                                "info": {
+                                    "totalTime": 21,
+                                    "payment": 1400,
+                                    "totalWalk": 450,
+                                    "busTransitCount": 0,
+                                    "subwayTransitCount": 1,
+                                },
+                                "subPath": [
+                                    {"trafficType": 3, "sectionTime": 5, "distance": 250},
+                                    {
+                                        "trafficType": 1,
+                                        "sectionTime": 11,
+                                        "distance": 3500,
+                                        "stationCount": 2,
+                                        "startName": "삼성",
+                                        "endName": "잠실",
+                                        "lane": [{"name": "수도권 2호선"}],
+                                    },
+                                    {"trafficType": 3, "sectionTime": 5, "distance": 200},
+                                ],
+                            }
+                        ]
+                    }
+                },
+            )
+        return httpx.Response(500)
+
+    db_path = tmp_path / "odsay_test.sqlite3"
+    svc = MapService(
+        api_key="",
+        odsay_api_key="abc%2Bdef%2F123%3D",
+        odsay_referer="https://bemyagent.example.com",
+        cache=TravelCache(db_path),
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    dep = datetime(2026, 12, 13, 11, 40, tzinfo=KST)
+
+    first = svc.estimate_travel("코엑스", "잠실역", dep, include_taxi=True)
+    assert first.transit_source == "odsay"
+    assert first.transit_minutes == 21
+    assert first.transit_fare_krw == 1400
+    assert first.transfer_count == 0
+    assert "수도권 2호선 삼성→잠실" in first.transit_route_summary
+    assert first.kakao_map_url.startswith("https://map.kakao.com/link/from/")
+    assert odsay_calls == 1
+
+    # 같은 인스턴스 2차 호출 -> ODsay 메모리 캐시 적중 (외부 HTTP 추가 호출 0회)
+    second = svc.estimate_travel("코엑스", "잠실역", dep, include_taxi=True)
+    assert second.transit_source == "memory_cache"
+    assert second.transit_minutes == 21
+    assert odsay_calls == 1
+
+    # ODsay 오류 응답 시에도 예외 없이 거리 공식으로 자동 폴백
+    def error_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"error": {"code": "500", "msg": "IP not allowed"}})
+
+    svc_err = MapService(
+        api_key="",
+        odsay_api_key="bad_ip_key",
+        cache=TravelCache(":memory:"),
+        http_client=httpx.Client(transport=httpx.MockTransport(error_handler)),
+    )
+    fallback = svc_err.estimate_travel("코엑스", "잠실역", dep, include_taxi=False)
+    assert fallback.transit_source == "formula_fallback"
+    assert fallback.transit_minutes > 0
+    assert fallback.kakao_map_url.startswith("https://map.kakao.com/link/from/")
