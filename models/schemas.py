@@ -38,6 +38,8 @@ TravelSource = Literal[
     "cache",
     "haversine_fallback",
 ]
+TransitSource = Literal["odsay", "memory_cache", "formula_fallback"]
+TransitStepMode = Literal["walk", "subway", "bus", "other"]
 
 ConflictSeverity = Literal["IMPOSSIBLE", "WARNING", "POSSIBLE"]
 ConflictReasonCode = Literal[
@@ -201,8 +203,20 @@ class Coordinates(BaseModel):
     source: CoordinateSource = Field(..., description="조회 출처")
 
 
+class TransitStep(BaseModel):
+    """[F2] 대중교통 단계별 상세 경로 (도보 / 지하철 / 버스)."""
+
+    mode: TransitStepMode = Field(..., description="walk | subway | bus | other")
+    line_name: Optional[str] = Field(default=None, description="지하철 호선명 또는 버스 번호")
+    start_name: Optional[str] = Field(default=None, description="승차 역/정류장명")
+    end_name: Optional[str] = Field(default=None, description="하차 역/정류장명")
+    station_count: Optional[int] = Field(default=None, ge=0, description="이동 정거장/역 수")
+    distance_m: int = Field(default=0, ge=0, description="구간 거리(m)")
+    duration_minutes: int = Field(default=0, ge=0, description="구간 소요시간(분)")
+
+
 class TravelEstimate(BaseModel):
-    """두 지점 간 이동시간(대중교통/택시) 계산 결과."""
+    """두 지점 간 이동시간(대중교통 상세 경로 + 택시 + 카카오맵 링크) 계산 결과."""
 
     origin: str
     destination: str
@@ -210,10 +224,26 @@ class TravelEstimate(BaseModel):
     dest_coord: Coordinates
     distance_km: float = Field(..., ge=0.0)
     transit_minutes: int = Field(..., ge=0, description="대중교통 예상 소요시간(분)")
+    transit_fare_krw: Optional[int] = Field(default=None, ge=0, description="대중교통 예상 요금(원)")
+    transfer_count: Optional[int] = Field(default=None, ge=0, description="대중교통 환승 횟수")
+    total_walk_minutes: Optional[int] = Field(default=None, ge=0, description="총 도보 시간(분)")
+    transit_steps: list[TransitStep] = Field(
+        default_factory=list,
+        description="ODsay 기반 단계별 대중교통·도보 상세 경로",
+    )
+    transit_route_summary: str = Field(
+        default="",
+        description="한 줄 요약 경로 (예: 도보 6분 → 6호선 안암→합정(9정거장) → 2호선 합정→신촌 → 도보 8분)",
+    )
+    transit_source: TransitSource = Field(
+        default="formula_fallback",
+        description="대중교통 경로 산출 출처 (odsay | memory_cache | formula_fallback)",
+    )
     taxi_minutes: Optional[int] = Field(default=None, ge=0, description="자동차/택시 소요시간(분)")
     taxi_fare_krw: Optional[int] = Field(default=None, ge=0, description="예상 택시 요금(원)")
     departure_time: datetime = Field(..., description="조회 기준 출발 시각 (KST)")
-    calculation_source: TravelSource = Field(..., description="소요시간 산출 출처")
+    calculation_source: TravelSource = Field(..., description="택시/거리 산출 출처")
+    kakao_map_url: str = Field(default="", description="카카오맵 원클릭 길찾기 바로가기 URL")
 
     @field_validator("departure_time", mode="after")
     @classmethod

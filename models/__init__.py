@@ -19,6 +19,9 @@ from models.schemas import (
     ResolutionLever,
     SessionState,
     SourceType,
+    TransitSource,
+    TransitStep,
+    TransitStepMode,
     TravelEstimate,
     TravelLegEvaluation,
 )
@@ -42,6 +45,9 @@ __all__ = [
     "ResolutionLever",
     "SessionState",
     "SourceType",
+    "TransitSource",
+    "TransitStep",
+    "TransitStepMode",
     "TravelEstimate",
     "TravelLegEvaluation",
 ]

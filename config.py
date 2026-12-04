@@ -22,6 +22,8 @@ class Settings(BaseSettings):
 
     # 외부 API 키 (비워두면 Fallback 모드로 동작)
     kakao_rest_api_key: str = ""
+    odsay_api_key: str = ""
+    odsay_referer: str = ""
 
     # 카카오 빌더 외부 MCP 헤더 인증용 키 (비워두면 인증 미적용)
     mcp_api_key: str = ""
@@ -94,3 +96,7 @@ KAKAO_LOCAL_KEYWORD_URL: str = "https://dapi.kakao.com/v2/local/search/keyword.j
 KAKAO_LOCAL_ADDRESS_URL: str = "https://dapi.kakao.com/v2/local/search/address.json"
 KAKAO_MOBILITY_FUTURE_URL: str = "https://apis-navi.kakaomobility.com/v1/future/directions"
 KAKAO_MOBILITY_LIVE_URL: str = "https://apis-navi.kakaomobility.com/v1/directions"
+ODSAY_TRANSIT_URL: str = "https://api.odsay.com/v1/api/searchPubTransPathT"
+
+# ODsay 경로 단기 메모리 캐시 TTL(초) — ODsay 약관 준수를 위해 영구 DB 저장 대신 단기 메모리만 사용
+ODSAY_MEMORY_CACHE_TTL_SECONDS: int = 900
