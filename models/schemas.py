@@ -10,7 +10,8 @@
 from __future__ import annotations
 
 from datetime import date, datetime
-from typing import Literal, Optional
+import re
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -60,6 +61,45 @@ LeverType = Literal[
 ]
 
 
+_EMPTY_SENTINELS = {"", "null", "none", "n/a", "tbd", "미정", "미확정", "추후공지", "추후 공지"}
+
+
+def _clean_optional_temporal(value: Any) -> Any:
+    """LLM이 빈 문자열·'TBD'·점/슬래시 날짜('2026.12.12 09:00')로 넘겨도 안전하게 정규화."""
+    if value is None or isinstance(value, (datetime, date)):
+        return value
+    if isinstance(value, str):
+        s = value.strip()
+        if s.lower() in _EMPTY_SENTINELS:
+            return None
+        s = re.sub(r"^(\d{4})[./](\d{1,2})[./](\d{1,2})", r"\1-\2-\3", s)
+        s = re.sub(
+            r"^(\d{4})-(\d{1,2})-(\d{1,2})",
+            lambda m: f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}",
+            s,
+        )
+        return s
+    return value
+
+
+def _clean_optional_score(value: Any) -> Any:
+    """LLM이 중요도를 빈 문자열·실수·문자열('5')로 넘겨도 1~5 정수로 안전 보정."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        s = value.strip()
+        if s.lower() in _EMPTY_SENTINELS:
+            return None
+        try:
+            num = int(round(float(s)))
+            return max(1, min(5, num))
+        except ValueError:
+            return value
+    if isinstance(value, (int, float)):
+        return max(1, min(5, int(round(value))))
+    return value
+
+
 def _normalize_kst(value: Optional[datetime]) -> Optional[datetime]:
     """모든 datetime을 KST(Asia/Seoul) timezone-aware로 통일."""
     if value is None:
@@ -83,6 +123,11 @@ class AlternativeSlot(BaseModel):
     end_time: datetime
     entry_deadline: Optional[datetime] = None
     location: Optional[str] = None
+
+    @field_validator("start_time", "end_time", "entry_deadline", mode="before")
+    @classmethod
+    def coerce_slot_temporal(cls, v: Any) -> Any:
+        return _clean_optional_temporal(v)
 
     @field_validator("start_time", "end_time", "entry_deadline", mode="after")
     @classmethod
@@ -169,6 +214,23 @@ class Event(BaseModel):
         ge=0,
         description="응시료·취소 수수료 등 금전 비용(원) — 포기 시 손실 안내용",
     )
+
+    @field_validator(
+        "start_time",
+        "end_time",
+        "entry_deadline",
+        "tbd_window_start",
+        "tbd_window_end",
+        mode="before",
+    )
+    @classmethod
+    def coerce_event_temporal(cls, v: Any) -> Any:
+        return _clean_optional_temporal(v)
+
+    @field_validator("importance_score", mode="before")
+    @classmethod
+    def coerce_importance_score(cls, v: Any) -> Any:
+        return _clean_optional_score(v)
 
     @field_validator("start_time", "end_time", "entry_deadline", mode="after")
     @classmethod

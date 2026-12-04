@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Optional, Sequence
 
 from config import (
@@ -203,12 +203,20 @@ def _events_to_blocks_and_tbds(
             )
             continue
 
+        if ev.end_time is not None:
+            eff_end = ev.end_time
+        elif ev.category == "FIXED_EVENT":
+            default_min = 120 if ev.event_subtype == "exam" else 60
+            eff_end = _ensure_kst(ev.start_time) + timedelta(minutes=default_min)
+        else:
+            eff_end = ev.start_time
+
         blocks.append(
             ScheduleBlock(
                 block_id=ev.event_id,
                 title=ev.title,
                 start_time=ev.start_time,
-                end_time=ev.end_time or ev.start_time,
+                end_time=eff_end,
                 is_online=ev.is_online,
                 is_fixed_event=(ev.category == "FIXED_EVENT"),
                 is_offline_exam=(not ev.is_online and ev.event_subtype == "exam"),
