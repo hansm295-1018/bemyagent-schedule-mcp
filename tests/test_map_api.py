@@ -56,7 +56,7 @@ def test_deterministic_transit_and_taxi_formulas() -> None:
 
 def test_fallback_geocode_and_same_venue_without_api_key() -> None:
     """API 키 없이 내장 랜드마크 매칭, 괄호 제거, 동일 장소 단축, 미등록 장소 예외를 검증한다."""
-    svc = MapService(api_key="", cache=TravelCache(":memory:"))
+    svc = MapService(api_key="", odsay_api_key="", cache=TravelCache(":memory:"))
 
     c1 = svc.geocode_place("서울특별시 성북구 안암로 145 (고려대학교)")
     assert c1.source == "builtin_fallback"
@@ -139,7 +139,12 @@ def test_mock_kakao_local_and_mobility_future_directions_with_cache(tmp_path: Pa
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
     db_path = tmp_path / "travel_cache.sqlite3"
-    svc = MapService(api_key="test_secret_key", cache=TravelCache(db_path), http_client=client)
+    svc = MapService(
+        api_key="test_secret_key",
+        odsay_api_key="",
+        cache=TravelCache(db_path),
+        http_client=client,
+    )
 
     future_dt = (datetime.now(KST) + timedelta(days=3)).replace(
         hour=11, minute=10, second=0, microsecond=0
@@ -162,7 +167,12 @@ def test_mock_kakao_local_and_mobility_future_directions_with_cache(tmp_path: Pa
     assert call_count_after_first == 4  # addr hit + addr miss + keyword hit + future directions
 
     # 새 MapService 인스턴스가 동일 SQLite 캐시를 열어도 외부 HTTP 호출 0회로 동일 결과 반환
-    svc2 = MapService(api_key="test_secret_key", cache=TravelCache(db_path), http_client=client)
+    svc2 = MapService(
+        api_key="test_secret_key",
+        odsay_api_key="",
+        cache=TravelCache(db_path),
+        http_client=client,
+    )
     second = svc2.estimate_travel(
         "서울특별시 성북구 안암로 145",
         "연세대학교",
@@ -206,6 +216,7 @@ def test_mobility_future_failure_falls_back_to_live_then_haversine() -> None:
 
     svc_live = MapService(
         api_key="key",
+        odsay_api_key="",
         cache=TravelCache(":memory:"),
         http_client=httpx.Client(transport=httpx.MockTransport(handler_live_ok)),
     )
@@ -220,6 +231,7 @@ def test_mobility_future_failure_falls_back_to_live_then_haversine() -> None:
 
     svc_down = MapService(
         api_key="key",
+        odsay_api_key="",
         cache=TravelCache(":memory:"),
         http_client=httpx.Client(transport=httpx.MockTransport(handler_all_fail)),
     )
@@ -237,7 +249,7 @@ def test_cache_key_isolates_fallback_mode_from_live_api_mode(tmp_path: Path) -> 
     )
 
     # 1) 키 없이 실행 -> fallback 캐시 저장
-    svc_no_key = MapService(api_key="", cache=TravelCache(db_path))
+    svc_no_key = MapService(api_key="", odsay_api_key="", cache=TravelCache(db_path))
     fallback_est = svc_no_key.estimate_travel("코엑스", "잠실역", future_dt, include_taxi=True)
     assert fallback_est.calculation_source == "haversine_fallback"
 
@@ -263,6 +275,7 @@ def test_cache_key_isolates_fallback_mode_from_live_api_mode(tmp_path: Path) -> 
 
     svc_with_key = MapService(
         api_key="real_key",
+        odsay_api_key="",
         cache=TravelCache(db_path),
         http_client=httpx.Client(transport=httpx.MockTransport(handler)),
     )
@@ -277,7 +290,7 @@ def test_map_api_ten_runs_identical_reproducibility() -> None:
     snapshots: list[str] = []
 
     for _ in range(10):
-        svc = MapService(api_key="", cache=TravelCache(":memory:"))
+        svc = MapService(api_key="", odsay_api_key="", cache=TravelCache(":memory:"))
         est = svc.estimate_travel(
             "서울특별시 강남구 영동대로 513",
             "서울특별시 송파구 올림픽로 240",

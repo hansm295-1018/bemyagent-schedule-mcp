@@ -1,0 +1,117 @@
+"""Streamable HTTP(/mcp) 실제 HTTP 프로토콜 및 x-api-key 인증 미들웨어 테스트."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+from starlette.testclient import TestClient
+
+from config import Settings
+import main as main_module
+from main import create_app
+
+MCP_HEADERS = {
+    "Accept": "application/json, text/event-stream",
+    "Content-Type": "application/json",
+}
+
+
+def _parse_sse_or_json(resp) -> dict:
+    if "application/json" in resp.headers.get("content-type", ""):
+        return resp.json()
+    for line in resp.text.splitlines():
+        if line.startswith("data:"):
+            return json.loads(line[len("data:") :].strip())
+    raise AssertionError(f"Unexpected MCP body: {resp.text}")
+
+
+def test_mcp_http_initialize_list_and_call_tool() -> None:
+    """실제 HTTP POST /mcp 요청으로 initialize -> tools/list -> tools/call 이 동작해야 한다."""
+    with TestClient(create_app()) as client:
+        r_init = client.post(
+            "/mcp",
+            headers=MCP_HEADERS,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "pytest", "version": "1.0"},
+                },
+            },
+        )
+        assert r_init.status_code == 200
+        init_body = _parse_sse_or_json(r_init)
+        assert init_body["result"]["serverInfo"]["name"] == "bemyagent-schedule-mcp"
+
+        r_list = client.post(
+            "/mcp",
+            headers=MCP_HEADERS,
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        )
+        assert r_list.status_code == 200
+        tools = _parse_sse_or_json(r_list)["result"]["tools"]
+        assert len(tools) == 5
+
+        r_call = client.post(
+            "/mcp",
+            headers=MCP_HEADERS,
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "load_preset_scenario",
+                    "arguments": {"preset_id": "december_hell"},
+                },
+            },
+        )
+        assert r_call.status_code == 200
+        call_body = _parse_sse_or_json(r_call)
+        payload = json.loads(call_body["result"]["content"][0]["text"])
+        assert payload["preset"]["preset_id"] == "december_hell"
+        assert payload["session_id"].startswith("sess_")
+
+
+def test_optional_api_key_middleware_protects_mcp_but_allows_health(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MCP_API_KEY 설정 시 /health는 열려 있고 /mcp는 유효한 x-api-key 또는 Bearer 헤더를 요구해야 한다."""
+    monkeypatch.setattr(
+        main_module,
+        "get_settings",
+        lambda: Settings(mcp_api_key="my-secret-mcp-key"),
+    )
+
+    with TestClient(create_app()) as client:
+        # /health는 인증 없이 200
+        r_health = client.get("/health")
+        assert r_health.status_code == 200
+        assert r_health.json()["mcp_auth_enabled"] is True
+
+        # 키 없이 /mcp 호출 -> 401
+        r_unauth = client.post(
+            "/mcp",
+            headers=MCP_HEADERS,
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+        )
+        assert r_unauth.status_code == 401
+
+        # 올바른 x-api-key 헤더 -> 200
+        r_ok = client.post(
+            "/mcp",
+            headers={**MCP_HEADERS, "x-api-key": "my-secret-mcp-key"},
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        )
+        assert r_ok.status_code == 200
+
+        # Authorization: Bearer 방식도 200
+        r_bearer = client.post(
+            "/mcp",
+            headers={**MCP_HEADERS, "Authorization": "Bearer my-secret-mcp-key"},
+            json={"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
+        )
+        assert r_bearer.status_code == 200
