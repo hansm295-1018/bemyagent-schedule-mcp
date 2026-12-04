@@ -308,8 +308,11 @@ def _coerce_ical_dt(raw_val: object, *, is_end: bool = False) -> tuple[datetime,
 
 
 def parse_raw_ics_entries(ics_text: str) -> list[CalendarEntry]:
-    """표준 `.ics` 텍스트를 파싱해 KST `CalendarEntry` 목록으로 반환."""
+    """표준 `.ics` 텍스트를 파싱해 KST `CalendarEntry` 목록으로 반환 (마크다운 코드펜스 자동 제거)."""
     cleaned = ics_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[A-Za-z0-9_-]*\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned).strip()
     if not cleaned:
         raise ValueError("입력된 .ics 텍스트가 비어 있습니다.")
 

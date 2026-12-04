@@ -23,7 +23,7 @@ from config import get_settings
 from models.schemas import Event, PresetScenario
 from services.buffer_calc import evaluate_travel_legs
 from services.conflict_engine import diagnose_conflicts
-from services.ics_builder import build_ics_output
+from services.ics_builder import build_ics_output, parse_ics_text
 from services.planner_engine import optimize_schedule
 from services.session_store import get_session, upsert_session
 
@@ -34,21 +34,38 @@ mcp = MCPServer(
 )
 
 
+def _merge_events_dedup(base: list[Event], extra: list[Event]) -> list[Event]:
+    """기존 일정과 추가 파싱된 .ics 일정을 event_id 중복 없이 결정론적으로 병합."""
+    merged = list(base)
+    seen = {ev.event_id for ev in merged}
+    for ev in extra:
+        if ev.event_id not in seen:
+            merged.append(ev)
+            seen.add(ev.event_id)
+    return merged
+
+
 def _resolve_events_and_origin(
     *,
     events: Optional[list[dict[str, Any]]],
     default_origin: Optional[str],
     session_id: Optional[str],
+    existing_ics_text: Optional[str] = None,
 ) -> tuple[str, list[Event], str]:
-    """session_id 또는 직접 전달된 events(stateless)에서 표준 Event 목록과 출발지를 복원."""
+    """session_id, 직접 전달된 events, 기존 캘린더(.ics) 텍스트에서 표준 Event 목록과 출발지를 복원."""
     parsed_events: Optional[list[Event]] = None
     if events is not None:
         parsed_events = [Event.model_validate(item) for item in events]
 
+    ics_events: list[Event] = []
+    if existing_ics_text and existing_ics_text.strip():
+        ics_events = parse_ics_text(existing_ics_text)
+
     if session_id:
         existing = get_session(session_id)
         if existing is not None:
-            resolved_events = parsed_events if parsed_events is not None else existing.events
+            base_events = parsed_events if parsed_events is not None else existing.events
+            resolved_events = _merge_events_dedup(base_events, ics_events)
             resolved_origin = default_origin or existing.default_origin
             state = upsert_session(
                 session_id=session_id,
@@ -57,16 +74,17 @@ def _resolve_events_and_origin(
             )
             return state.session_id, state.events, state.default_origin
 
-    if not parsed_events:
+    combined = _merge_events_dedup(parsed_events or [], ics_events)
+    if not combined:
         raise ValueError(
-            "유효한 events 목록 또는 기존 session_id가 필요합니다. "
+            "유효한 events 목록, existing_ics_text, 또는 기존 session_id가 필요합니다. "
             "데모 실행은 load_preset_scenario를 먼저 호출하세요."
         )
 
     state = upsert_session(
         session_id=session_id,
         default_origin=default_origin or "강남역",
-        events=parsed_events,
+        events=combined,
     )
     return state.session_id, state.events, state.default_origin
 
@@ -107,12 +125,14 @@ def calc_travel_and_buffer(
     events: Optional[list[dict[str, Any]]] = None,
     default_origin: Optional[str] = None,
     session_id: Optional[str] = None,
+    existing_ics_text: Optional[str] = None,
 ) -> dict[str, Any]:
-    """[F2] 오프라인 일정들의 좌표·이동시간·이탈/입실 버퍼·권장 출발시각·여유시간(Slack)을 계산합니다."""
+    """[F2] 오프라인 일정들(및 선택적 기존 .ics 캘린더)의 좌표·이동시간·버퍼·권장 출발시각·여유시간(Slack)을 계산합니다."""
     sid, resolved_events, resolved_origin = _resolve_events_and_origin(
         events=events,
         default_origin=default_origin,
         session_id=session_id,
+        existing_ics_text=existing_ics_text,
     )
     legs = evaluate_travel_legs(resolved_events, default_origin=resolved_origin)
     upsert_session(session_id=sid, travel_legs=legs)
@@ -131,12 +151,14 @@ def evaluate_conflicts(
     events: Optional[list[dict[str, Any]]] = None,
     default_origin: Optional[str] = None,
     session_id: Optional[str] = None,
+    existing_ics_text: Optional[str] = None,
 ) -> dict[str, Any]:
-    """[F3] 이동·버퍼 계산을 포함해 3단계 충돌 및 과밀·TBD 잠재 중첩 진단 리포트를 생성합니다."""
+    """[F3] 공고문 일정과 선택적 기존 .ics 캘린더를 합쳐 이동·버퍼·3단계 충돌 및 과밀·TBD 진단 리포트를 생성합니다."""
     sid, resolved_events, resolved_origin = _resolve_events_and_origin(
         events=events,
         default_origin=default_origin,
         session_id=session_id,
+        existing_ics_text=existing_ics_text,
     )
     legs = evaluate_travel_legs(resolved_events, default_origin=resolved_origin)
     report = diagnose_conflicts(
@@ -154,7 +176,7 @@ def evaluate_conflicts(
 # =============================================================================
 @mcp.tool()
 def optimize_schedule_plan(
-    importance_scores: dict[str, int],
+    importance_scores: dict[str, int | float | str],
     session_id: Optional[str] = None,
     events: Optional[list[dict[str, Any]]] = None,
     default_origin: Optional[str] = None,
@@ -166,10 +188,15 @@ def optimize_schedule_plan(
         default_origin=default_origin,
         session_id=session_id,
     )
+    normalized_scores: dict[str, int] = {}
+    for k, v in importance_scores.items():
+        if v is None or v == "":
+            continue
+        normalized_scores[k] = max(1, min(5, int(round(float(v)))))
     result = optimize_schedule(
         session_id=sid,
         events=resolved_events,
-        importance_scores=importance_scores,
+        importance_scores=normalized_scores,
         default_origin=resolved_origin,
         flexible_overrides=flexible_overrides,
     )

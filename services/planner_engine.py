@@ -340,11 +340,21 @@ def solve_component_exact(
 # =============================================================================
 # 2. 얇은 Event 어댑터 (MCP Tool 4 연동 영역)
 # =============================================================================
+def _default_fixed_end_time(event: Event) -> datetime:
+    """FIXED_EVENT에 end_time이 누락된 경우 유형별 기본 소요시간(시험 120분, 기타 60분) 보정."""
+    assert event.start_time is not None
+    start_kst = _ensure_kst(event.start_time)
+    if event.end_time is not None:
+        return _ensure_kst(event.end_time)
+    default_minutes = 120 if event.event_subtype == "exam" else 60
+    return start_kst + timedelta(minutes=default_minutes)
+
+
 def _build_candidate_task(event: Event, score: int) -> CandidateTask:
     """`Event` 1건을 4대 해결 레버 옵션이 포함된 `CandidateTask`로 변환."""
     assert event.start_time is not None
     start_kst = _ensure_kst(event.start_time)
-    end_kst = _ensure_kst(event.end_time or event.start_time)
+    end_kst = _default_fixed_end_time(event)
     duration = end_kst - start_kst
 
     options: list[TaskOption] = [
@@ -362,20 +372,22 @@ def _build_candidate_task(event: Event, score: int) -> CandidateTask:
 
     # 레버 3: 대체 회차 (alternative_slots)
     for slot in sorted(event.alternative_slots, key=lambda s: (s.start_time, s.slot_id)):
+        slot_start_kst = _ensure_kst(slot.start_time)
+        slot_end_kst = _ensure_kst(slot.end_time)
+        slot_span = f"{slot_start_kst.strftime('%H:%M')}~{slot_end_kst.strftime('%H:%M')}"
+        slot_display = slot.label if slot_span in slot.label else f"{slot.label} ({slot_span})"
         options.append(
             TaskOption(
                 option_id=f"ALT_{slot.slot_id}",
                 is_drop=False,
-                start_time=_ensure_kst(slot.start_time),
-                end_time=_ensure_kst(slot.end_time),
+                start_time=slot_start_kst,
+                end_time=slot_end_kst,
                 entry_deadline=slot.entry_deadline,
                 location=slot.location or event.location,
                 lever_type="CHANGE_ROUND",
                 lever_description=(
                     f"'{event.title}' 회차 변경: "
-                    f"{start_kst.strftime('%H:%M')}~{end_kst.strftime('%H:%M')} → "
-                    f"{slot.label} ({_ensure_kst(slot.start_time).strftime('%H:%M')}~"
-                    f"{_ensure_kst(slot.end_time).strftime('%H:%M')})"
+                    f"{start_kst.strftime('%H:%M')}~{end_kst.strftime('%H:%M')} → {slot_display}"
                 ),
                 slot_label=slot.label,
             )
@@ -579,7 +591,10 @@ def optimize_schedule(
     for ev in sorted(events, key=lambda e: e.event_id):
         clone = ev.model_copy(deep=True)
         raw_score = importance_scores.get(clone.event_id, clone.importance_score)
-        score = int(raw_score) if raw_score is not None else DEFAULT_IMPORTANCE_SCORE
+        if raw_score is None or raw_score == "":
+            score = DEFAULT_IMPORTANCE_SCORE
+        else:
+            score = int(round(float(raw_score)))
         score = max(1, min(5, score))
         clone.importance_score = score
         if clone.event_id in flex_map:

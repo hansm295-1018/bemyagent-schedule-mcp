@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from config import KST
-from main import app, load_preset_scenario, mcp
+from main import create_app, load_preset_scenario, mcp
 from models.schemas import Event, PresetScenario
 from services.session_store import clear_all_sessions, get_session
 from starlette.testclient import TestClient
@@ -69,7 +69,7 @@ def test_health_endpoint_and_mcp_tools_registered() -> None:
     """/health 엔드포인트와 5개 MCP Tool이 정상 등록되어 있어야 한다."""
     import asyncio
 
-    with TestClient(app) as client:
+    with TestClient(create_app()) as client:
         resp = client.get("/health")
     assert resp.status_code == 200
     body = resp.json()

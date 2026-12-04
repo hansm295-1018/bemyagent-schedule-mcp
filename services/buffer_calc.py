@@ -123,7 +123,13 @@ def evaluate_event_pair_leg(
         raise ValueError("연속 이동 구간 계산에는 두 일정 모두 location이 필요합니다.")
 
     svc = map_service or get_default_map_service()
-    prev_end = _ensure_kst(prev_event.end_time or prev_event.start_time)
+    if prev_event.end_time is not None:
+        prev_end = _ensure_kst(prev_event.end_time)
+    elif prev_event.category == "FIXED_EVENT":
+        default_min = 120 if prev_event.event_subtype == "exam" else 60
+        prev_end = _ensure_kst(prev_event.start_time) + timedelta(minutes=default_min)
+    else:
+        prev_end = _ensure_kst(prev_event.start_time)
     departure_available_at = prev_end + timedelta(minutes=EXIT_BUFFER_MINUTES)
     effective_arrival, entry_buf = compute_effective_arrival_deadline(next_event)
 
