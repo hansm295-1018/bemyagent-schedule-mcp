@@ -193,6 +193,7 @@ def generate_ics_output(
             raise ValueError(f"session_id='{session_id}' 세션을 찾을 수 없습니다.")
         if events is not None:
             target_events = [Event.model_validate(item) for item in events]
+            updated_legs = evaluate_travel_legs(target_events, default_origin=state.default_origin)
         elif state.optimization_result is not None:
             plan = (
                 state.optimization_result.plan_b
@@ -200,13 +201,16 @@ def generate_ics_output(
                 else state.optimization_result.plan_a
             )
             target_events = plan.scheduled_events
+            # 확정된 Plan(회차 변경·유연 일정 이동 반영) 기준으로 이동 구간·권장 출발시각 재계산
+            updated_legs = evaluate_travel_legs(target_events, default_origin=state.default_origin)
         else:
             target_events = state.events
+            updated_legs = state.travel_legs
         output = build_ics_output(
             session_id=session_id,
             plan_label=plan_choice,
             events=target_events,
-            travel_legs=state.travel_legs,
+            travel_legs=updated_legs,
         )
         return output.model_dump(mode="json")
 
