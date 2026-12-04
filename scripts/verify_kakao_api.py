@@ -51,60 +51,65 @@ def main() -> int:
         hour=11, minute=40, second=0, microsecond=0
     )
 
+    def _check(label: str, url: str, params: dict[str, object], headers: dict[str, str]) -> httpx.Response | None:
+        try:
+            resp = client.get(url, params=params, headers=headers)
+            print(f"{label}: HTTP {resp.status_code}")
+            if resp.status_code != 200:
+                print(f"      응답: {resp.text[:250]}")
+            return resp
+        except httpx.HTTPError as exc:
+            print(f"{label}: 네트워크 오류 ({type(exc).__name__}: {exc})")
+            return None
+
     with httpx.Client(timeout=5.0) as client:
         # 1) 카카오 로컬 주소 검색
-        r_addr = client.get(
+        _check(
+            "[1/5] 카카오 로컬 주소 검색",
             KAKAO_LOCAL_ADDRESS_URL,
-            params={"query": "서울특별시 성북구 안암로 145", "size": 1},
-            headers=kakao_headers,
+            {"query": "서울특별시 성북구 안암로 145", "size": 1},
+            kakao_headers,
         )
-        print(f"[1/5] 카카오 로컬 주소 검색: HTTP {r_addr.status_code}")
-        if r_addr.status_code != 200:
-            print(f"      응답: {r_addr.text[:250]}")
 
         # 2) 카카오 로컬 키워드 검색
-        r_kw = client.get(
+        _check(
+            "[2/5] 카카오 로컬 키워드 검색",
             KAKAO_LOCAL_KEYWORD_URL,
-            params={"query": "강남역", "size": 1},
-            headers=kakao_headers,
+            {"query": "강남역", "size": 1},
+            kakao_headers,
         )
-        print(f"[2/5] 카카오 로컬 키워드 검색: HTTP {r_kw.status_code}")
-        if r_kw.status_code != 200:
-            print(f"      응답: {r_kw.text[:250]}")
 
         # 3) 카카오 모빌리티 실시간 길찾기 (코엑스 -> 잠실)
-        r_live = client.get(
+        r_live = _check(
+            "[3/5] 카카오 모빌리티 길찾기(/v1/directions)",
             KAKAO_MOBILITY_LIVE_URL,
-            params={"origin": "127.058828,37.512570", "destination": "127.098167,37.511116"},
-            headers=kakao_headers,
+            {"origin": "127.058828,37.512570", "destination": "127.098167,37.511116"},
+            kakao_headers,
         )
-        print(f"[3/5] 카카오 모빌리티 길찾기(/v1/directions): HTTP {r_live.status_code}")
-        if r_live.status_code != 200:
-            print(f"      응답: {r_live.text[:250]}")
+        if r_live is not None and r_live.status_code != 200:
             print("      -> 401/403이면 https://developers.kakaomobility.com 에서 앱 활성화를 확인하세요.")
 
         # 4) 카카오 모빌리티 미래 운행 정보 (내일 11:40 KST)
-        r_fut = client.get(
+        _check(
+            "[4/5] 카카오 모빌리티 미래 길찾기(/v1/future/directions)",
             KAKAO_MOBILITY_FUTURE_URL,
-            params={
+            {
                 "origin": "127.058828,37.512570",
                 "destination": "127.098167,37.511116",
                 "departure_time": future_dt.strftime("%Y%m%d%H%M"),
             },
-            headers=kakao_headers,
+            kakao_headers,
         )
-        print(f"[4/5] 카카오 모빌리티 미래 길찾기(/v1/future/directions): HTTP {r_fut.status_code}")
-        if r_fut.status_code != 200:
-            print(f"      응답: {r_fut.text[:250]}")
 
         # 5) ODsay 대중교통 상세 경로 (고려대 -> 연세대)
         if odsay_key:
             odsay_headers = {"Accept": "application/json"}
             if odsay_referer:
                 odsay_headers["Referer"] = odsay_referer
-            r_odsay = client.get(
+            r_odsay = _check(
+                "[5/5] ODsay 대중교통 길찾기",
                 ODSAY_TRANSIT_URL,
-                params={
+                {
                     "SX": "127.032362",
                     "SY": "37.589387",
                     "EX": "126.938572",
@@ -112,13 +117,13 @@ def main() -> int:
                     "lang": 0,
                     "apiKey": odsay_key,
                 },
-                headers=odsay_headers,
+                odsay_headers,
             )
-            print(f"[5/5] ODsay 대중교통 길찾기: HTTP {r_odsay.status_code}")
-            body = r_odsay.json() if r_odsay.status_code == 200 else {}
-            if body.get("error"):
-                print(f"      ODsay 에러: {body['error']}")
-                print("      -> IP/도메인 인증 오류면 ODsay 콘솔에 현재 공인 IP 또는 Referer 도메인을 등록하세요.")
+            if r_odsay is not None and r_odsay.status_code == 200:
+                body = r_odsay.json()
+                if body.get("error"):
+                    print(f"      ODsay 에러: {body['error']}")
+                    print("      -> IP 인증 오류면 ODsay 콘솔에 현재 공인 IP를 등록하세요.")
         else:
             print("[5/5] ODsay 대중교통 길찾기: SKIP (.env에 ODSAY_API_KEY 미설정)")
 
