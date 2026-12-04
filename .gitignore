@@ -1,0 +1,35 @@
+# Environment & Secrets (절대 커밋 금지!)
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual Environments
+.venv/
+venv/
+ENV/
+
+# Runtime Cache & Temp Data
+cache/
+*.sqlite
+*.sqlite3
+*.db
+*.log
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

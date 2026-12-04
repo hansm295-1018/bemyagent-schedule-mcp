@@ -1,0 +1,87 @@
+"""공통 계약(schemas, preset, session_store, MCP 툴 등록) 검증 테스트."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from config import KST
+from main import app, load_preset_scenario, mcp
+from models.schemas import Event, PresetScenario
+from services.session_store import clear_all_sessions, get_session
+from starlette.testclient import TestClient
+
+
+def test_design_doc_page4_event_json_is_fully_compatible() -> None:
+    """설계서 4페이지 기본 Event JSON 12개 필드가 수정 없이 그대로 검증되어야 한다."""
+    raw = {
+        "event_id": "EVT_2026_01",
+        "title": "A대학교 2027학년도 수시 논술고사",
+        "category": "FIXED_EVENT",
+        "start_time": "2026-12-12T09:00:00",
+        "end_time": "2026-12-12T11:00:00",
+        "entry_deadline": "2026-12-12T08:30:00",
+        "location": "서울특별시 성북구 안암로 145",
+        "is_tbd": False,
+        "is_flexible": False,
+        "importance_score": 5,
+        "citation": "논술전형 모집요강 p.14 - 고사 당일 08:30까지 지정 고사장 입실 완료",
+        "notes": "응시료 60,000원, 신분증 및 수험표 필수 지참, 타 전형 중복지원 불가",
+    }
+    event = Event.model_validate(raw)
+
+    assert event.event_id == "EVT_2026_01"
+    assert event.start_time is not None
+    assert event.start_time.tzinfo == KST
+    assert event.end_time is not None and event.end_time.tzinfo == KST
+    assert event.entry_deadline is not None and event.entry_deadline.tzinfo == KST
+    assert event.is_online is False
+    assert event.source_type == "announcement"
+
+
+def test_december_hell_preset_schema_and_coverage() -> None:
+    """F6 내장 프리셋이 스키마를 통과하고 핵심 시나리오 조건을 모두 포함해야 한다."""
+    preset_path = Path(__file__).resolve().parent.parent / "presets" / "december_hell.json"
+    scenario = PresetScenario.model_validate(json.loads(preset_path.read_text(encoding="utf-8")))
+
+    assert scenario.preset_id == "december_hell"
+    assert len(scenario.events) >= 8
+    assert any(e.is_tbd for e in scenario.events), "TBD 시나리오 이벤트 필요"
+    assert any(e.is_flexible for e in scenario.events), "유연 일정 이동 시나리오 이벤트 필요"
+    assert any(e.alternative_slots for e in scenario.events), "회차 변경 시나리오 이벤트 필요"
+    assert sum(1 for e in scenario.events if e.is_major_deadline) >= 3, "주간 대형 마감 3건 이상 필요"
+    assert all(e.event_id in scenario.default_importance_scores for e in scenario.events)
+
+
+def test_load_preset_scenario_tool_and_session_store() -> None:
+    """Tool 1(load_preset_scenario) 호출 시 세션 저장소에 정상 적재되어야 한다."""
+    clear_all_sessions()
+    result = load_preset_scenario(preset_id="december_hell")
+
+    sid = result["session_id"]
+    stored = get_session(sid)
+    assert stored is not None
+    assert stored.default_origin == "강남역"
+    assert len(stored.events) == len(result["preset"]["events"])
+
+
+def test_health_endpoint_and_mcp_tools_registered() -> None:
+    """/health 엔드포인트와 5개 MCP Tool이 정상 등록되어 있어야 한다."""
+    import asyncio
+
+    with TestClient(app) as client:
+        resp = client.get("/health")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "ok"
+    assert body["transport"] == "streamable-http"
+
+    tools = asyncio.run(mcp.list_tools())
+    tool_names = {tool.name for tool in tools}
+    assert tool_names == {
+        "load_preset_scenario",
+        "calc_travel_and_buffer",
+        "evaluate_conflicts",
+        "optimize_schedule_plan",
+        "generate_ics_output",
+    }

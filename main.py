@@ -1,0 +1,285 @@
+"""[Part A] FastMCP(Streamable HTTP) 서버 진입점 및 5개 MCP Tool 등록.
+
+카카오 빌더(`builder.be-myagent.ai`) 외부 MCP 연결 규격 준수:
+- 전송 프로토콜: Streamable HTTP (`/mcp`)
+- 헬스체크: `GET /health`
+- 인증 방식: 환경변수 `MCP_API_KEY` 설정 시 `x-api-key` 헤더 검증 (미설정 시 인증 없음)
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Literal, Optional
+
+import uvicorn
+from mcp.server.mcpserver import MCPServer
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+from config import get_settings
+from models.schemas import Event, PresetScenario
+from services.buffer_calc import evaluate_travel_legs
+from services.conflict_engine import diagnose_conflicts
+from services.ics_builder import build_ics_output
+from services.planner_engine import optimize_schedule
+from services.session_store import get_session, upsert_session
+
+PRESETS_DIR = Path(__file__).resolve().parent / "presets"
+
+mcp = MCPServer(
+    name="bemyagent-schedule-mcp",
+)
+
+
+def _resolve_events_and_origin(
+    *,
+    events: Optional[list[dict[str, Any]]],
+    default_origin: Optional[str],
+    session_id: Optional[str],
+) -> tuple[str, list[Event], str]:
+    """session_id 또는 직접 전달된 events(stateless)에서 표준 Event 목록과 출발지를 복원."""
+    parsed_events: Optional[list[Event]] = None
+    if events is not None:
+        parsed_events = [Event.model_validate(item) for item in events]
+
+    if session_id:
+        existing = get_session(session_id)
+        if existing is not None:
+            resolved_events = parsed_events if parsed_events is not None else existing.events
+            resolved_origin = default_origin or existing.default_origin
+            state = upsert_session(
+                session_id=session_id,
+                default_origin=resolved_origin,
+                events=resolved_events,
+            )
+            return state.session_id, state.events, state.default_origin
+
+    if not parsed_events:
+        raise ValueError(
+            "유효한 events 목록 또는 기존 session_id가 필요합니다. "
+            "데모 실행은 load_preset_scenario를 먼저 호출하세요."
+        )
+
+    state = upsert_session(
+        session_id=session_id,
+        default_origin=default_origin or "강남역",
+        events=parsed_events,
+    )
+    return state.session_id, state.events, state.default_origin
+
+
+# =============================================================================
+# Tool 1: [F6] 원클릭 데모 프리셋 로드
+# =============================================================================
+@mcp.tool()
+def load_preset_scenario(
+    preset_id: str = "december_hell",
+    session_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """[F6] 심사위원 원클릭 시연용 내장 데이터셋('지옥의 12월 종합 1세트')을 로드하고 세션을 생성합니다."""
+    preset_path = PRESETS_DIR / f"{preset_id}.json"
+    if not preset_path.is_file():
+        available = sorted(p.stem for p in PRESETS_DIR.glob("*.json"))
+        raise ValueError(f"알 수 없는 preset_id='{preset_id}'. 사용 가능: {available}")
+
+    raw_data = json.loads(preset_path.read_text(encoding="utf-8"))
+    scenario = PresetScenario.model_validate(raw_data)
+
+    state = upsert_session(
+        session_id=session_id,
+        default_origin=scenario.default_origin,
+        events=scenario.events,
+    )
+    return {
+        "session_id": state.session_id,
+        "preset": scenario.model_dump(mode="json"),
+    }
+
+
+# =============================================================================
+# Tool 2: [F2] 장소 좌표 변환 + 이동시간 및 이탈·입실 버퍼(Slack) 계산
+# =============================================================================
+@mcp.tool()
+def calc_travel_and_buffer(
+    events: Optional[list[dict[str, Any]]] = None,
+    default_origin: Optional[str] = None,
+    session_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """[F2] 오프라인 일정들의 좌표·이동시간·이탈/입실 버퍼·권장 출발시각·여유시간(Slack)을 계산합니다."""
+    sid, resolved_events, resolved_origin = _resolve_events_and_origin(
+        events=events,
+        default_origin=default_origin,
+        session_id=session_id,
+    )
+    legs = evaluate_travel_legs(resolved_events, default_origin=resolved_origin)
+    upsert_session(session_id=sid, travel_legs=legs)
+    return {
+        "session_id": sid,
+        "default_origin": resolved_origin,
+        "travel_legs": [leg.model_dump(mode="json") for leg in legs],
+    }
+
+
+# =============================================================================
+# Tool 3: [F3] 3단계 충돌(불가/위험/가능), 주간 과밀, TBD 잠재 중첩 진단
+# =============================================================================
+@mcp.tool()
+def evaluate_conflicts(
+    events: Optional[list[dict[str, Any]]] = None,
+    default_origin: Optional[str] = None,
+    session_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """[F3] 이동·버퍼 계산을 포함해 3단계 충돌 및 과밀·TBD 잠재 중첩 진단 리포트를 생성합니다."""
+    sid, resolved_events, resolved_origin = _resolve_events_and_origin(
+        events=events,
+        default_origin=default_origin,
+        session_id=session_id,
+    )
+    legs = evaluate_travel_legs(resolved_events, default_origin=resolved_origin)
+    report = diagnose_conflicts(
+        session_id=sid,
+        events=resolved_events,
+        travel_legs=legs,
+        default_origin=resolved_origin,
+    )
+    upsert_session(session_id=sid, travel_legs=legs, conflict_report=report)
+    return report.model_dump(mode="json")
+
+
+# =============================================================================
+# Tool 4: [F4] 사용자 중요도(1~5점) 기반 Plan A/B 조합 최적화 및 4대 해결 레버
+# =============================================================================
+@mcp.tool()
+def optimize_schedule_plan(
+    importance_scores: dict[str, int],
+    session_id: Optional[str] = None,
+    events: Optional[list[dict[str, Any]]] = None,
+    default_origin: Optional[str] = None,
+    flexible_overrides: Optional[dict[str, bool]] = None,
+) -> dict[str, Any]:
+    """[F4] 사용자 중요도(1~5점)와 수정 조건을 반영해 Plan A/B 및 4대 해결 레버를 도출합니다."""
+    sid, resolved_events, resolved_origin = _resolve_events_and_origin(
+        events=events,
+        default_origin=default_origin,
+        session_id=session_id,
+    )
+    result = optimize_schedule(
+        session_id=sid,
+        events=resolved_events,
+        importance_scores=importance_scores,
+        default_origin=resolved_origin,
+        flexible_overrides=flexible_overrides,
+    )
+    upsert_session(session_id=sid, optimization_result=result)
+    return result.model_dump(mode="json")
+
+
+# =============================================================================
+# Tool 5: [F5] 확정 일정 표준 .ics 및 구글 캘린더 원클릭 링크 생성
+# =============================================================================
+@mcp.tool()
+def generate_ics_output(
+    plan_choice: Literal["Plan A", "Plan B"] = "Plan A",
+    session_id: Optional[str] = None,
+    events: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """[F5] 확정된 Plan(또는 이벤트 목록)으로 VALARM·체크포인트가 포함된 표준 .ics 및 구글 캘린더 링크를 생성합니다."""
+    if session_id:
+        state = get_session(session_id)
+        if state is None:
+            raise ValueError(f"session_id='{session_id}' 세션을 찾을 수 없습니다.")
+        if events is not None:
+            target_events = [Event.model_validate(item) for item in events]
+        elif state.optimization_result is not None:
+            plan = (
+                state.optimization_result.plan_b
+                if plan_choice == "Plan B" and state.optimization_result.plan_b is not None
+                else state.optimization_result.plan_a
+            )
+            target_events = plan.scheduled_events
+        else:
+            target_events = state.events
+        output = build_ics_output(
+            session_id=session_id,
+            plan_label=plan_choice,
+            events=target_events,
+            travel_legs=state.travel_legs,
+        )
+        return output.model_dump(mode="json")
+
+    if not events:
+        raise ValueError("session_id 또는 확정 events 목록 중 하나를 반드시 전달해야 합니다.")
+
+    parsed_events = [Event.model_validate(item) for item in events]
+    output = build_ics_output(
+        session_id="stateless",
+        plan_label=plan_choice,
+        events=parsed_events,
+        travel_legs=None,
+    )
+    return output.model_dump(mode="json")
+
+
+# =============================================================================
+# ASGI App 조립 (헬스체크 + 선택적 x-api-key 인증 미들웨어)
+# =============================================================================
+class OptionalApiKeyMiddleware(BaseHTTPMiddleware):
+    """환경변수 MCP_API_KEY 설정 시 /mcp 요청의 x-api-key 헤더 검증."""
+
+    async def dispatch(self, request: Request, call_next: Any) -> Any:
+        expected_key = get_settings().mcp_api_key.strip()
+        if expected_key and request.url.path != "/health":
+            provided = request.headers.get("x-api-key", "").strip()
+            if not provided:
+                auth_header = request.headers.get("authorization", "")
+                if auth_header.lower().startswith("bearer "):
+                    provided = auth_header[7:].strip()
+            if provided != expected_key:
+                return JSONResponse(
+                    {"error": "Unauthorized: invalid or missing x-api-key"},
+                    status_code=401,
+                )
+        return await call_next(request)
+
+
+async def health_check(_request: Request) -> JSONResponse:
+    """배포 환경 헬스체크 엔드포인트."""
+    settings = get_settings()
+    return JSONResponse(
+        {
+            "status": "ok",
+            "service": "bemyagent-schedule-mcp",
+            "transport": "streamable-http",
+            "kakao_api_configured": bool(settings.kakao_rest_api_key.strip()),
+            "mcp_auth_enabled": bool(settings.mcp_api_key.strip()),
+        }
+    )
+
+
+def create_app() -> Any:
+    """Streamable HTTP MCP + /health ASGI 앱 생성."""
+    settings = get_settings()
+    app = mcp.streamable_http_app(
+        streamable_http_path="/mcp",
+        stateless_http=True,
+        host=settings.mcp_host,
+    )
+    app.routes.insert(0, Route("/health", health_check, methods=["GET"]))
+    app.add_middleware(OptionalApiKeyMiddleware)
+    return app
+
+
+app = create_app()
+
+
+if __name__ == "__main__":
+    settings = get_settings()
+    uvicorn.run(
+        "main:app",
+        host=settings.mcp_host,
+        port=settings.mcp_port,
+        reload=False,
+    )
