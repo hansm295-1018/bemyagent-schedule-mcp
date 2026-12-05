@@ -1,0 +1,30 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# Git & IDE
+.git
+.gitignore
+.vscode
+.idea
+
+# Virtual environments & caches
+.venv
+venv
+__pycache__
+*.py[cod]
+.pytest_cache
+.mypy_cache
+.ruff_cache
+
+# Runtime data & local artifacts
+cache/
+*.sqlite
+*.sqlite3
+*.db
+*.log
+
+# Dev/test only files not required in runtime image
+tests/
+docs/

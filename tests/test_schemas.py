@@ -96,3 +96,62 @@ def test_health_endpoint_and_mcp_tools_registered() -> None:
         "generate_dday_briefing",
         "fetch_announcement_url",
     }
+
+
+def test_session_store_sqlite_persistence_and_ttl_expiry(tmp_path: Path) -> None:
+    """SQLite 세션 저장소가 재기동(새 인스턴스) 후에도 상태를 복원하고 TTL 만료 세션을 정리해야 한다."""
+    from services.session_store import SessionStore
+
+    db_file = tmp_path / "sessions.sqlite3"
+    store1 = SessionStore(db_path=str(db_file), ttl_seconds=60)
+    ev = Event(
+        event_id="EVT_PERSIST_01",
+        title="지속성 검증 시험",
+        category="FIXED_EVENT",
+        start_time="2026-12-12T09:00:00",
+        end_time="2026-12-12T11:00:00",
+        location="고려대학교",
+    )
+    store1.upsert(
+        session_id="persist_sess",
+        default_origin="신촌역",
+        events=[ev],
+        generated_ics=("plan_a", "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n"),
+        now=1000.0,
+    )
+    store1.upsert(
+        session_id="fresh_sess",
+        default_origin="강남역",
+        events=[ev],
+        now=1050.0,
+    )
+
+    # 컨테이너 재기동 시뮬레이션: 기존 스토어 종료 후 동일 SQLite 파일로 새 인스턴스 생성
+    store1.close()
+    store2 = SessionStore(db_path=str(db_file), ttl_seconds=60)
+    try:
+        restored = store2.get("persist_sess", now=1030.0)
+        assert restored is not None
+        assert restored.default_origin == "신촌역"
+        assert restored.origin_confirmed is True
+        assert len(restored.events) == 1
+        assert restored.events[0].start_time is not None
+        assert restored.events[0].start_time.tzinfo == KST
+        assert restored.generated_ics_by_plan["plan_a"].startswith("BEGIN:VCALENDAR")
+
+        # TTL(60초) 경과 시 만료된 세션만 삭제되고 fresh_sess는 유지
+        deleted = store2.prune_expired(now=1070.0)
+        assert deleted == 1
+        assert store2.get("persist_sess", now=1070.0) is None
+        assert store2.get("fresh_sess", now=1070.0) is not None
+    finally:
+        store2.close()
+
+
+def test_settings_effective_port_prefers_platform_port() -> None:
+    """호스팅 플랫폼 PORT 환경변수가 있으면 MCP_PORT보다 우선 적용되어야 한다."""
+    from config import Settings
+
+    assert Settings(mcp_port=8000, port=None).effective_port == 8000
+    assert Settings(mcp_port=9000, port=None).effective_port == 9000
+    assert Settings(mcp_port=8000, port=8080).effective_port == 8080

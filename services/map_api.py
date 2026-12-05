@@ -133,15 +133,27 @@ def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     return round(2 * earth_radius_km * asin(sqrt(a)), 3)
 
 
+def _compact_kakao_label(name: str, fallback: str) -> str:
+    """카카오맵 핀 라벨에서 시/도·구 접두어를 줄이고 8자 이하로 압축해 URL 퍼센트 인코딩 폭증을 방지."""
+    cleaned = re.sub(r"[/,]+", " ", _normalize_query(name)).strip()
+    cleaned = re.sub(
+        r"^(?:서울특별시|경기도|인천광역시|부산광역시|대구광역시|대전광역시|광주광역시|울산광역시)\s+",
+        "",
+        cleaned,
+    )
+    cleaned = re.sub(r"^[가-힣]+(?:구|시|군)\s+", "", cleaned)
+    return cleaned[:8].strip() or fallback
+
+
 def build_kakao_map_route_url(
     origin_name: str,
     origin_coord: Coordinates,
     dest_name: str,
     dest_coord: Coordinates,
 ) -> str:
-    """카카오맵 원클릭 길찾기 바로가기 URL 생성 (라벨 16자 제한으로 URL 퍼센트 인코딩 폭증 방지)."""
-    clean_origin = re.sub(r"[/,]+", " ", _normalize_query(origin_name)).strip()[:16] or "출발지"
-    clean_dest = re.sub(r"[/,]+", " ", _normalize_query(dest_name)).strip()[:16] or "도착지"
+    """카카오맵 원클릭 길찾기 바로가기 URL 생성 (좌표 기반 길찾기 + 8자 간결 라벨)."""
+    clean_origin = _compact_kakao_label(origin_name, "출발")
+    clean_dest = _compact_kakao_label(dest_name, "도착")
     return (
         f"https://map.kakao.com/link/from/{quote(clean_origin, safe='')},"
         f"{origin_coord.lat:.6f},{origin_coord.lng:.6f}"

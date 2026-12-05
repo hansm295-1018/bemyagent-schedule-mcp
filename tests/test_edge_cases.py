@@ -204,3 +204,78 @@ def test_missing_default_origin_sets_origin_confirmed_false_and_notice(
     assert rep_confirmed["origin_confirmed"] is True
     assert rep_confirmed["default_origin"] == "신촌역"
     assert "[출발지 확인 필요]" not in rep_confirmed["markdown_summary"]
+
+
+def test_freeform_llm_aliases_and_title_keyed_scores_end_to_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LLM이 event_id·category 생략 및 별칭 키(name/start/end/place/priority)로 보내도 전 단계가 성공해야 한다."""
+    from main import generate_dday_briefing, generate_ics_output
+
+    clear_all_sessions()
+    isolated_map = MapService(api_key="", odsay_api_key="", cache=TravelCache(":memory:"))
+    monkeypatch.setattr(map_api_module, "_DEFAULT_SERVICE", isolated_map)
+
+    # 실제 빌더에서 실패했던 자유 일정(강남역 팀 회의 + 판교역 조정 가능 미팅) + 별칭 키 재현
+    messy_events = [
+        {
+            "name": "팀 회의",
+            "date": "2026-12-06",
+            "start": "14:00",
+            "end": "15:00",
+            "place": "강남역",
+            "category": "meeting",
+            "flexible": "고정",
+            "priority": 5,
+            "notes": None,
+        },
+        {
+            "name": "클라이언트 미팅",
+            "start_time": "2026-12-06 15:10",
+            "end_time": "2026-12-06 16:10",
+            "address": "판교역",
+            "category": "FLEXIBLE_EVENT",
+            "importance": "3",
+        },
+    ]
+
+    rep = evaluate_conflicts(events=messy_events, default_origin="강남역")
+    assert rep.get("ok") is not False
+    assert rep["total_events"] == 2
+    assert rep["impossible_count"] == 1
+    sid = rep["session_id"]
+
+    # importance_scores 생략 시 이벤트 내장 중요도 사용 + 제목 키 오버라이드 모두 동작
+    opt_auto = optimize_schedule_plan(session_id=sid)
+    assert opt_auto.get("ok") is not False
+    assert len(opt_auto["plan_a"]["selected_event_ids"]) == 2
+    assert opt_auto["plan_a"]["total_importance_score"] == 8
+    assert any(lv["lever_type"] == "MOVE_FLEXIBLE_EVENT" for lv in opt_auto["plan_a"]["applied_levers"])
+
+    opt_title_keys = optimize_schedule_plan(
+        importance_scores={"팀 회의": 5, "클라이언트 미팅": 4},
+        session_id=sid,
+    )
+    assert opt_title_keys["plan_a"]["total_importance_score"] == 9
+
+    ics = generate_ics_output(session_id=sid, plan_choice="Plan A")
+    assert ics.get("ok") is not False
+    assert ics["event_count"] == 2
+    assert "calendar.google.com" in ics["markdown_summary"]
+
+    brief = generate_dday_briefing(session_id=sid, plan_choice="Plan A")
+    assert brief.get("ok") is not False
+    assert brief["day_count"] == 1
+
+
+def test_invalid_tool_input_returns_structured_error_instead_of_raising() -> None:
+    """빌더가 예외 메시지를 숨기지 않도록 잘못된 입력은 구조화 JSON(ok=False)으로 반환해야 한다."""
+    clear_all_sessions()
+    err_empty = evaluate_conflicts(events=[])
+    assert err_empty["ok"] is False
+    assert err_empty["tool"] == "evaluate_conflicts"
+    assert "error" in err_empty and "hint" in err_empty
+
+    err_missing_title = evaluate_conflicts(events=[{"start_time": "2026-12-06T14:00:00"}])
+    assert err_missing_title["ok"] is False
+    assert err_missing_title["tool"] == "evaluate_conflicts"

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+import hashlib
 import re
 from typing import Any, Literal, Optional
 
@@ -110,6 +111,184 @@ def _normalize_kst(value: Optional[datetime]) -> Optional[datetime]:
     if value.tzinfo is None:
         return value.replace(tzinfo=KST)
     return value.astimezone(KST)
+
+
+_VALID_CATEGORIES: set[str] = {"DEADLINE", "FIXED_EVENT", "CHECKPOINT"}
+_VALID_SUBTYPES: set[str] = {
+    "exam",
+    "interview",
+    "meeting",
+    "personal",
+    "deadline",
+    "checkpoint",
+    "other",
+}
+_TRUE_TOKENS: set[str] = {
+    "true",
+    "1",
+    "yes",
+    "y",
+    "flexible",
+    "movable",
+    "adjustable",
+    "유연",
+    "조정가능",
+    "조정 가능",
+    "변경가능",
+    "변경 가능",
+}
+_FALSE_TOKENS: set[str] = {
+    "false",
+    "0",
+    "no",
+    "n",
+    "fixed",
+    "고정",
+    "불가",
+    "고정일정",
+    "고정 일정",
+}
+_ONLINE_LOCATION_TOKENS: tuple[str, ...] = ("온라인", "online", "비대면", "zoom", "화상", "웹 제출")
+
+
+def _coerce_bool_value(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        token = value.strip().lower()
+        if token in _TRUE_TOKENS:
+            return True
+        if token in _FALSE_TOKENS:
+            return False
+    return default
+
+
+def _combine_date_and_hhmm(date_val: Any, time_val: Any) -> Any:
+    """LLM이 date='2026-12-06', start_time='14:00'처럼 분리 전달해도 ISO datetime으로 결합."""
+    if not isinstance(time_val, str) or not date_val:
+        return time_val
+    t = time_val.strip()
+    if re.fullmatch(r"\d{1,2}:\d{2}(?::\d{2})?", t):
+        d_clean = _clean_optional_temporal(str(date_val))
+        if isinstance(d_clean, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", d_clean):
+            parts = t.split(":")
+            hh = int(parts[0])
+            mm = int(parts[1])
+            ss = int(parts[2]) if len(parts) == 3 else 0
+            return f"{d_clean}T{hh:02d}:{mm:02d}:{ss:02d}"
+    return time_val
+
+
+def _infer_event_subtype(raw_hint: str, title: str, category: str) -> str:
+    combined = f"{raw_hint} {title}".lower()
+    if category == "DEADLINE":
+        return "deadline"
+    if category == "CHECKPOINT":
+        return "checkpoint"
+    if any(k in combined for k in ("exam", "시험", "필기", "논술", "코딩테스트", "코테", "자격증", "고사")):
+        return "exam"
+    if any(k in combined for k in ("interview", "면접", "발표", "pt")):
+        return "interview"
+    if any(k in combined for k in ("meeting", "회의", "미팅", "스터디", "세미나", "상담")):
+        return "meeting"
+    if any(k in combined for k in ("personal", "약속", "개인", "식사", "병원")):
+        return "personal"
+    return "other"
+
+
+def _make_deterministic_auto_event_id(title: str, start_raw: Any) -> str:
+    seed = f"{title.strip()}|{start_raw or ''}"
+    digest = hashlib.sha1(seed.encode("utf-8")).hexdigest()[:8].upper()
+    return f"EVT_{digest}"
+
+
+class EventInput(BaseModel):
+    """MCP 도구 호출 시 LLM에게 정확한 일정 입력 필드를 안내하는 관대한 입력 스키마.
+
+    `extra='allow'`와 선택 기본값을 두어 LLM이 일부 필드를 생략하거나 별칭 키를 써도
+    MCP 전송 계층에서 거절되지 않고 `Event` 정규화 로직으로 안전하게 변환됩니다.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    event_id: Optional[str] = Field(
+        default=None,
+        description="고유 일정 ID (예: EVT_01, 생략 시 자동 생성)",
+    )
+    title: Optional[str] = Field(
+        default=None,
+        description="일정명 (필수, 예: 팀 회의, A기업 필기시험)",
+    )
+    category: Optional[str] = Field(
+        default="FIXED_EVENT",
+        description="일정 분류: FIXED_EVENT(시간지정 일정) | DEADLINE(서류·접수 마감) | CHECKPOINT",
+    )
+    start_time: Optional[str] = Field(
+        default=None,
+        description="시작 시각 ISO 8601 KST (예: 2026-12-06T14:00:00)",
+    )
+    end_time: Optional[str] = Field(
+        default=None,
+        description="종료 시각 ISO 8601 KST (예: 2026-12-06T15:00:00)",
+    )
+    entry_deadline: Optional[str] = Field(
+        default=None,
+        description="명시된 입실마감 시각 ISO 8601 KST (선택)",
+    )
+    location: Optional[str] = Field(
+        default=None,
+        description="오프라인 장소명 또는 주소 (예: 강남역, 판교역, 서울특별시 성북구 안암로 145)",
+    )
+    is_flexible: Optional[bool | str] = Field(
+        default=False,
+        description="시간 조정 가능 여부 (고정=false, 조정 가능=true)",
+    )
+    is_tbd: Optional[bool | str] = Field(
+        default=False,
+        description="날짜·시간·장소 미확정(TBD) 여부",
+    )
+    is_online: Optional[bool | str] = Field(
+        default=False,
+        description="온라인·비대면 일정 여부 (true면 이동시간 제외)",
+    )
+    importance_score: Optional[int | float | str] = Field(
+        default=None,
+        description="사용자 중요도 1~5점 (선택)",
+    )
+    event_subtype: Optional[str] = Field(
+        default=None,
+        description="세부 유형: exam | interview | meeting | personal | deadline | checkpoint | other",
+    )
+    flexible_window_minutes: Optional[int] = Field(
+        default=None,
+        description="유연 일정 전후 이동 허용 폭(분, 선택)",
+    )
+    notes: Optional[str] = Field(
+        default="",
+        description="유의사항·준비물·응시료·환불 규정 등 (선택)",
+    )
+    citation: Optional[str] = Field(
+        default="",
+        description="공고문 원문 근거 (선택)",
+    )
+    alternative_slots: Optional[list[dict[str, Any]]] = Field(
+        default=None,
+        description="대체 회차 목록 (선택)",
+    )
+    tbd_window_start: Optional[str] = Field(
+        default=None,
+        description="TBD 추정 시작일 YYYY-MM-DD (선택)",
+    )
+    tbd_window_end: Optional[str] = Field(
+        default=None,
+        description="TBD 추정 종료일 YYYY-MM-DD (선택)",
+    )
+    cost_krw: Optional[int] = Field(
+        default=None,
+        description="응시료·취소 수수료 등 금액(원, 선택)",
+    )
 
 
 # =============================================================================
@@ -217,6 +396,113 @@ class Event(BaseModel):
         ge=0,
         description="응시료·취소 수수료 등 금전 비용(원) — 포기 시 손실 안내용",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def coerce_llm_aliases_and_defaults(cls, raw: Any) -> Any:
+        """LLM이 흔히 쓰는 별칭 키·누락 필드·자유 category 문자열을 결정론적으로 정규화."""
+        if not isinstance(raw, dict):
+            return raw
+
+        data = dict(raw)
+
+        def _pick_alias(canonical: str, aliases: tuple[str, ...]) -> None:
+            cur = data.get(canonical)
+            if cur is not None and cur != "":
+                return
+            for alias in aliases:
+                val = data.get(alias)
+                if val is not None and val != "":
+                    data[canonical] = val
+                    return
+
+        _pick_alias("event_id", ("id", "eventId", "uid"))
+        _pick_alias("title", ("name", "summary", "event_name", "subject"))
+        _pick_alias("start_time", ("start", "startTime", "start_at", "begin"))
+        _pick_alias("end_time", ("end", "endTime", "end_at", "finish"))
+        _pick_alias("entry_deadline", ("entryDeadline", "arrival_deadline", "checkin_deadline"))
+        _pick_alias("location", ("place", "address", "venue", "where"))
+        _pick_alias("is_flexible", ("flexible", "movable", "adjustable", "can_reschedule"))
+        _pick_alias("is_tbd", ("tbd", "tentative"))
+        _pick_alias("is_online", ("online", "remote", "virtual"))
+        _pick_alias("importance_score", ("importance", "priority", "score", "weight"))
+        _pick_alias("notes", ("note", "description", "memo", "details"))
+        _pick_alias("event_subtype", ("subtype", "type", "event_type"))
+        _pick_alias("flexible_window_minutes", ("flex_window", "shift_window_minutes", "max_shift_minutes"))
+        _pick_alias("cost_krw", ("cost", "fee", "fee_krw"))
+
+        # date + HH:MM 분리 입력 결합
+        date_hint = data.get("date")
+        if date_hint:
+            if data.get("start_time"):
+                data["start_time"] = _combine_date_and_hhmm(date_hint, data["start_time"])
+            if data.get("end_time"):
+                data["end_time"] = _combine_date_and_hhmm(date_hint, data["end_time"])
+            if data.get("entry_deadline"):
+                data["entry_deadline"] = _combine_date_and_hhmm(date_hint, data["entry_deadline"])
+
+        # null 안전 보정
+        if data.get("notes") is None:
+            data["notes"] = ""
+        if data.get("citation") is None:
+            data["citation"] = ""
+        if data.get("alternative_slots") is None:
+            data["alternative_slots"] = []
+        if "is_flexible" in data and data["is_flexible"] is not None:
+            data["is_flexible"] = _coerce_bool_value(data["is_flexible"], default=False)
+        else:
+            data["is_flexible"] = False
+        if "is_tbd" in data and data["is_tbd"] is not None:
+            data["is_tbd"] = _coerce_bool_value(data["is_tbd"], default=False)
+        else:
+            data["is_tbd"] = False
+        explicit_online = data.get("is_online")
+        if explicit_online is not None:
+            data["is_online"] = _coerce_bool_value(explicit_online, default=False)
+        else:
+            loc_str = str(data.get("location") or "").strip().lower()
+            data["is_online"] = bool(
+                loc_str and any(tok in loc_str for tok in _ONLINE_LOCATION_TOKENS)
+            )
+
+        # category 자유 문자열/누락 자동 정규화
+        raw_cat = str(data.get("category") or "").strip()
+        upper_cat = raw_cat.upper()
+        if upper_cat in _VALID_CATEGORIES:
+            canonical_cat = upper_cat
+        else:
+            lower_cat = raw_cat.lower()
+            if any(k in lower_cat for k in ("deadline", "마감", "제출", "접수")):
+                canonical_cat = "DEADLINE"
+            elif any(k in lower_cat for k in ("checkpoint", "체크포인트")):
+                canonical_cat = "CHECKPOINT"
+            else:
+                canonical_cat = "FIXED_EVENT"
+                if any(k in lower_cat for k in ("flex", "유연", "조정", "movable")) and raw.get(
+                    "is_flexible"
+                ) is None:
+                    data["is_flexible"] = True
+                if "tbd" in lower_cat or "미정" in lower_cat or "미확정" in lower_cat:
+                    data["is_tbd"] = True
+        data["category"] = canonical_cat
+
+        # event_subtype 누락 또는 비표준 문자열 자동 추론
+        raw_sub = str(data.get("event_subtype") or "").strip().lower()
+        title_str = str(data.get("title") or "").strip()
+        if raw_sub in _VALID_SUBTYPES:
+            data["event_subtype"] = raw_sub
+        else:
+            data["event_subtype"] = _infer_event_subtype(
+                f"{raw_cat} {raw_sub}", title_str, canonical_cat
+            )
+
+        # event_id 누락 시 결정론적 자동 생성
+        if not str(data.get("event_id") or "").strip():
+            data["event_id"] = _make_deterministic_auto_event_id(
+                title_str or "EVENT", data.get("start_time")
+            )
+
+        return data
 
     @field_validator(
         "start_time",

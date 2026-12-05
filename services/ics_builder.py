@@ -450,6 +450,7 @@ def _event_to_calendar_entry(
 def _build_markdown_summary(
     *,
     plan_label: str,
+    filename: str,
     main_entries: Sequence[CalendarEntry],
     checkpoint_entries: Sequence[CalendarEntry],
     gcal_links: Sequence[GoogleCalendarLink],
@@ -487,7 +488,10 @@ def _build_markdown_summary(
             note = ev.tbd_note or "일시·장소 추후 확정"
             lines.append(f"- **{ev.title}**: {note}")
 
-    if download_url:
+    has_absolute_download_url = bool(
+        download_url and download_url.strip().startswith(("http://", "https://"))
+    )
+    if has_absolute_download_url:
         lines.extend(
             [
                 "",
@@ -495,12 +499,21 @@ def _build_markdown_summary(
                 f"- [확정 일정 .ics 다운로드]({download_url}) *(구글·애플·아웃룩 캘린더 일괄 가져오기 지원)*",
             ]
         )
+    elif not embed_ics_in_markdown:
+        lines.extend(
+            [
+                "",
+                "### 3. 표준 iCalendar (`.ics`) 일괄 등록",
+                f"- 확정 일정 {len(main_entries)}건과 D-7·D-3·D-1 체크포인트 {len(checkpoint_entries)}건이 포함된 표준 `.ics` 파일(`{filename}`)이 생성되었습니다.",
+                '- 전체 일괄 등록용 파일 코드가 필요하면 **".ics 원문 코드 보여줘"**라고 요청해 주세요.',
+            ]
+        )
 
     if embed_ics_in_markdown:
         lines.extend(
             [
                 "",
-                "### 3. 표준 iCalendar (`.ics`) 일괄 등록 코드" if not download_url else "#### `.ics` 원문 코드",
+                "### 3. 표준 iCalendar (`.ics`) 일괄 등록 코드" if not has_absolute_download_url else "#### `.ics` 원문 코드",
                 "아래 내용을 `confirmed_schedule.ics`로 저장해 구글·애플·아웃룩 캘린더에 한 번에 가져올 수 있습니다.",
                 "",
                 "```ics",
@@ -547,12 +560,18 @@ def build_ics_output(
 
     gcal_links = []
     for entry in main_entries:
-        # 구글 캘린더 URL에는 장문 원문 출처·이중 인코딩 URL·이동경로를 제외하고 핵심 안내만 담아 URL 폭증 방지
-        concise_gcal_lines = [
-            ln.strip()
-            for ln in entry.description.splitlines()
-            if ln.strip() and not ln.startswith(("카카오맵 길찾기:", "이동 경로:", "원문 출처:"))
-        ]
+        # 구글 캘린더 URL은 한글 퍼센트 인코딩(1자=9바이트) 폭증과 빌더 응답 잘림을 막기 위해
+        # 권장 출발·입실 마감 핵심 시각만 간결히 담고, 전체 상세 설명은 .ics 파일 본문에 유지합니다.
+        gcal_parts: list[str] = []
+        if entry.recommended_departure_at is not None:
+            gcal_parts.append(f"출발 {entry.recommended_departure_at.strftime('%H:%M')}")
+        for ln in entry.description.splitlines():
+            s_ln = ln.strip()
+            if s_ln.startswith("입실 마감:"):
+                hhmm_match = re.search(r"(\d{2}:\d{2})", s_ln)
+                if hhmm_match:
+                    gcal_parts.append(f"입실 {hhmm_match.group(1)}")
+                break
         gcal_links.append(
             GoogleCalendarLink(
                 event_id=entry.entry_id,
@@ -562,7 +581,7 @@ def build_ics_output(
                     start_time=entry.start_time,
                     end_time=entry.end_time,
                     location=entry.location,
-                    details="\n".join(concise_gcal_lines),
+                    details=" | ".join(gcal_parts),
                     is_all_day=entry.is_all_day,
                 ),
             )
@@ -573,6 +592,7 @@ def build_ics_output(
 
     markdown_summary = _build_markdown_summary(
         plan_label=plan_label,
+        filename=filename,
         main_entries=main_entries,
         checkpoint_entries=checkpoint_entries,
         gcal_links=gcal_links,

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Optional
 from zoneinfo import ZoneInfo
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -28,16 +29,24 @@ class Settings(BaseSettings):
     # 카카오 빌더 외부 MCP 헤더 인증용 키 (비워두면 인증 미적용)
     mcp_api_key: str = ""
 
-    # Streamable HTTP 서버 바인딩
+    # Streamable HTTP 서버 바인딩 (플랫폼 표준 PORT 주입 시 우선 호환)
     mcp_host: str = "0.0.0.0"
     mcp_port: int = 8000
+    port: Optional[int] = None
     public_base_url: str = ""  # 배포 공개 URL (설정 시 .ics 절대 다운로드 링크 생성)
 
-    # 이동시간 캐시 SQLite 경로 (동일 시나리오 재실행 일관성 보장)
+    # 이동시간 캐시 및 세션 저장소 SQLite 경로 (재기동 복구 + 동일 시나리오 재실행 일관성)
     travel_cache_path: str = "cache/travel_cache.sqlite3"
+    session_db_path: str = "cache/sessions.sqlite3"
+    session_ttl_seconds: int = 86400 * 3  # 세션 기본 보존 기간 72시간
 
     # 기본 타임존 (한국 표준시 고정)
     app_timezone: str = "Asia/Seoul"
+
+    @property
+    def effective_port(self) -> int:
+        """호스팅 플랫폼이 주입하는 PORT 환경변수가 있으면 우선 사용하고, 없으면 MCP_PORT를 사용."""
+        return self.port if self.port is not None else self.mcp_port
 
 
 @lru_cache(maxsize=1)
