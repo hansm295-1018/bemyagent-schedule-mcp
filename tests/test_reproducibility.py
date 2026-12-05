@@ -32,7 +32,7 @@ def test_ten_runs_identical_reproducibility(monkeypatch: pytest.MonkeyPatch) -> 
         isolated_map = MapService(api_key="", odsay_api_key="", cache=TravelCache(":memory:"))
         monkeypatch.setattr(map_api_module, "_DEFAULT_SERVICE", isolated_map)
 
-        loaded = load_preset_scenario(preset_id="december_hell", session_id="repro_fixed_session")
+        loaded = load_preset_scenario(preset_id="jobseeker_hell", session_id="repro_fixed_session")
         sid = loaded["session_id"]
         scores = loaded["preset"]["default_importance_scores"]
 
@@ -46,7 +46,7 @@ def test_ten_runs_identical_reproducibility(monkeypatch: pytest.MonkeyPatch) -> 
         assert conflict_report["impossible_count"] >= 2
         assert plan_result["plan_a"]["total_importance_score"] == sum(scores.values())
         assert len(tbd_report["safe_slots"]) >= 2
-        assert dday_briefing["cost_summary"]["confirmed_event_cost_krw"] == 110000
+        assert dday_briefing["cost_summary"]["confirmed_event_cost_krw"] == 50000
         assert ics_result["event_count"] == 8
         assert "BEGIN:VCALENDAR" in ics_result["ics_content"]
 

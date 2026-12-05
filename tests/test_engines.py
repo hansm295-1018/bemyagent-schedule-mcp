@@ -28,7 +28,7 @@ def _offline_map_service() -> MapService:
 
 
 def _load_december_hell() -> PresetScenario:
-    preset_path = Path(__file__).resolve().parent.parent / "presets" / "december_hell.json"
+    preset_path = Path(__file__).resolve().parent.parent / "presets" / "jobseeker_hell.json"
     return PresetScenario.model_validate(json.loads(preset_path.read_text(encoding="utf-8")))
 
 

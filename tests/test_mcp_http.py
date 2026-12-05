@@ -54,7 +54,7 @@ def test_mcp_http_initialize_list_and_call_tool() -> None:
         )
         assert r_list.status_code == 200
         tools = _parse_sse_or_json(r_list)["result"]["tools"]
-        assert len(tools) == 8
+        assert len(tools) == 7
 
         r_call = client.post(
             "/mcp",
@@ -65,14 +65,14 @@ def test_mcp_http_initialize_list_and_call_tool() -> None:
                 "method": "tools/call",
                 "params": {
                     "name": "load_preset_scenario",
-                    "arguments": {"preset_id": "december_hell"},
+                    "arguments": {"preset_id": "jobseeker_hell"},
                 },
             },
         )
         assert r_call.status_code == 200
         call_body = _parse_sse_or_json(r_call)
         payload = json.loads(call_body["result"]["content"][0]["text"])
-        assert payload["preset"]["preset_id"] == "december_hell"
+        assert payload["preset"]["preset_id"] == "jobseeker_hell"
         assert payload["session_id"].startswith("sess_")
 
 

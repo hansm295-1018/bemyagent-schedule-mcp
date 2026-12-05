@@ -178,7 +178,7 @@ def main() -> int:
             # -----------------------------------------------------------------
             # Step 4-1: Tool 1 (load_preset_scenario)
             # -----------------------------------------------------------------
-            print("\n=== [4단계] Tool 1 호출: load_preset_scenario (F6 샘플 로드) ===")
+            print("\n=== [4단계] Tool 1 호출: load_preset_scenario (F6 취준생 샘플 로드) ===")
             rpc_t1 = _post_mcp(
                 client,
                 mcp_url,
@@ -187,7 +187,7 @@ def main() -> int:
                 method="tools/call",
                 params={
                     "name": "load_preset_scenario",
-                    "arguments": {"preset_id": "december_hell"},
+                    "arguments": {"preset_id": "jobseeker_hell"},
                 },
                 show_raw=args.raw,
             )

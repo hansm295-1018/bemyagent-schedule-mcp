@@ -380,6 +380,10 @@ class ConflictReport(BaseModel):
 
     session_id: str
     default_origin: str
+    origin_confirmed: bool = Field(
+        default=True,
+        description="사용자가 기준 출발지를 직접 입력했는지 여부 (False면 임시 기본값 적용 안내)",
+    )
     total_events: int
     impossible_count: int = Field(..., ge=0)
     warning_count: int = Field(..., ge=0)
@@ -600,6 +604,7 @@ class SessionState(BaseModel):
 
     session_id: str
     default_origin: str = "강남역"
+    origin_confirmed: bool = False
     events: list[Event] = Field(default_factory=list)
     travel_legs: list[TravelLegEvaluation] = Field(default_factory=list)
     conflict_report: Optional[ConflictReport] = None

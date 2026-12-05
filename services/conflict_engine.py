@@ -230,6 +230,7 @@ def _build_conflict_markdown(
     *,
     session_id: str,
     default_origin: str,
+    origin_confirmed: bool,
     events: Sequence[Event],
     travel_legs: Sequence[TravelLegEvaluation],
     conflicts: Sequence[ConflictItem],
@@ -240,15 +241,29 @@ def _build_conflict_markdown(
     impossible = [c for c in conflicts if c.severity == "IMPOSSIBLE"]
     warnings = [c for c in conflicts if c.severity == "WARNING"]
 
+    origin_tag = (
+        f"**{default_origin}**"
+        if origin_confirmed
+        else f"**{default_origin}** *(미입력 임시 기준 — 출발지를 알려주시면 즉시 재계산합니다)*"
+    )
     lines: list[str] = [
         "## 1차 일정 충돌·이동시간 진단 리포트",
-        f"- 세션 ID: `{session_id}` / 기준 출발지: **{default_origin}**",
+        f"- 세션 ID: `{session_id}` / 기준 출발지: {origin_tag}",
         f"- 전체 일정: **{len(events)}건** | 물리적 불가: **{len(impossible)}건** | 위험·과밀: **{len(warnings)}건**",
-        "",
-        "### 1. 이동 구간 및 현실 버퍼(Slack) 계산 결과",
-        "| 구간 | 출발 가능 | 목표 도착 | 대중교통 | 여유(Slack) | 택시 대안 | 카카오맵 |",
-        "|---|---|---|---|---|---|---|",
     ]
+    if not origin_confirmed:
+        lines.append(
+            f"> [출발지 확인 필요] 기준 출발지가 입력되지 않아 임시로 '{default_origin}' 기준으로 계산했습니다. "
+            "실제 출발지(집 주소 또는 가까운 역)를 알려주시면 즉시 반영해 재계산해 드립니다."
+        )
+    lines.extend(
+        [
+            "",
+            "### 1. 이동 구간 및 현실 버퍼(Slack) 계산 결과",
+            "| 구간 | 출발 가능 | 목표 도착 | 대중교통 | 여유(Slack) | 택시 대안 | 카카오맵 |",
+            "|---|---|---|---|---|---|---|",
+        ]
+    )
 
     for leg in travel_legs:
         dep_s = leg.departure_available_at.strftime("%m/%d %H:%M")
@@ -303,6 +318,7 @@ def diagnose_conflicts(
     events: list[Event],
     travel_legs: list[TravelLegEvaluation],
     default_origin: str = "강남역",
+    origin_confirmed: bool = True,
 ) -> ConflictReport:
     """일정 목록과 이동·버퍼 평가 결과를 바탕으로 3단계 충돌 진단 리포트 생성."""
     blocks, tbds = _events_to_blocks_and_tbds(events)
@@ -470,6 +486,7 @@ def diagnose_conflicts(
     markdown_summary = _build_conflict_markdown(
         session_id=session_id,
         default_origin=default_origin,
+        origin_confirmed=origin_confirmed,
         events=events,
         travel_legs=travel_legs,
         conflicts=conflicts,
@@ -479,6 +496,7 @@ def diagnose_conflicts(
     return ConflictReport(
         session_id=session_id,
         default_origin=default_origin,
+        origin_confirmed=origin_confirmed,
         total_events=len(events),
         impossible_count=impossible_count,
         warning_count=warning_count,

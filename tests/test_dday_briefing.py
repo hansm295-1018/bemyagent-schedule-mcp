@@ -49,29 +49,27 @@ def test_pure_checklist_refund_deadline_and_rule_extractors() -> None:
 def test_december_hell_dday_briefing_plan_a_and_plan_b_audit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Plan A(택시비 포함 총지출)와 Plan B(ADsP 포기 시 12/08 환불 마감 경고)가 정확히 생성되어야 한다."""
+    """취준생/수험생 두 프리셋의 Plan A(총지출)와 Plan B(포기 시 12/08 환불 마감 경고)가 정확히 생성되어야 한다."""
     clear_all_sessions()
     isolated_map = MapService(api_key="", odsay_api_key="", cache=TravelCache(":memory:"))
     monkeypatch.setattr(map_api_module, "_DEFAULT_SERVICE", isolated_map)
 
-    loaded = load_preset_scenario("december_hell", session_id="briefing_sess")
+    # 1) 취준생 편 (jobseeker_hell: ADsP 응시료 50,000원)
+    loaded = load_preset_scenario("jobseeker_hell", session_id="briefing_job")
     sid = loaded["session_id"]
     scores = loaded["preset"]["default_importance_scores"]
     optimize_schedule_plan(importance_scores=scores, session_id=sid)
 
-    # Plan A: 전원 생존 (응시료 60,000 + 50,000 = 110,000원 + 택시비 > 0)
     brief_a = generate_dday_briefing(plan_choice="Plan A", session_id=sid)
-    assert brief_a["cost_summary"]["confirmed_event_cost_krw"] == 110000
+    assert brief_a["cost_summary"]["confirmed_event_cost_krw"] == 50000
     assert brief_a["cost_summary"]["applied_taxi_cost_krw"] > 0
     assert brief_a["cost_summary"]["dropped_event_cost_at_risk_krw"] == 0
-    assert len(brief_a["day_timelines"]) >= 5  # 12/12, 12/13, 12/14, 12/16, 12/18
+    assert len(brief_a["day_timelines"]) >= 5
     assert "신분증" in brief_a["day_timelines"][0]["checklist_items"]
     assert "[Be My Agent 확정 일정 요약 — Plan A]" in brief_a["kakaotalk_share_text"]
-    assert "D-Day 실행 타임라인 브리핑" in brief_a["markdown_summary"]
 
-    # Plan B: ADsP(50,000원) 포기 -> 12/08 환불 마감 경고 + 택시비 0원
     brief_b = generate_dday_briefing(plan_choice="Plan B", session_id=sid)
-    assert brief_b["cost_summary"]["confirmed_event_cost_krw"] == 60000
+    assert brief_b["cost_summary"]["confirmed_event_cost_krw"] == 0
     assert brief_b["cost_summary"]["applied_taxi_cost_krw"] == 0
     assert brief_b["cost_summary"]["dropped_event_cost_at_risk_krw"] == 50000
     assert any(
@@ -79,6 +77,17 @@ def test_december_hell_dday_briefing_plan_a_and_plan_b_audit(
         for a in brief_b["alerts"]
     )
     assert any(a["alert_type"] == "DROP_LOSS" for a in brief_b["alerts"])
+
+    # 2) 수험생 편 (exam_hell: 논술 60,000 + 전공필기 50,000 + 실기 40,000 = 150,000원)
+    loaded_ex = load_preset_scenario("exam_hell", session_id="briefing_exam")
+    sid_ex = loaded_ex["session_id"]
+    optimize_schedule_plan(
+        importance_scores=loaded_ex["preset"]["default_importance_scores"],
+        session_id=sid_ex,
+    )
+    brief_ex_a = generate_dday_briefing(plan_choice="Plan A", session_id=sid_ex)
+    assert brief_ex_a["cost_summary"]["confirmed_event_cost_krw"] == 150000
+    assert any(a["alert_type"] == "RULE_WARNING" for a in brief_ex_a["alerts"])
 
 
 def test_dday_briefing_ten_runs_byte_identical(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -39,30 +39,39 @@ def test_design_doc_page4_event_json_is_fully_compatible() -> None:
     assert event.source_type == "announcement"
 
 
-def test_december_hell_preset_schema_and_coverage() -> None:
-    """F6 내장 프리셋이 스키마를 통과하고 핵심 시나리오 조건을 모두 포함해야 한다."""
-    preset_path = Path(__file__).resolve().parent.parent / "presets" / "december_hell.json"
-    scenario = PresetScenario.model_validate(json.loads(preset_path.read_text(encoding="utf-8")))
+def test_both_persona_presets_schema_and_coverage() -> None:
+    """F6 내장 프리셋 2종(취준생/수험생)이 스키마를 통과하고 핵심 시나리오 조건을 모두 포함해야 한다."""
+    presets_dir = Path(__file__).resolve().parent.parent / "presets"
+    for pid in ("jobseeker_hell", "exam_hell"):
+        scenario = PresetScenario.model_validate(
+            json.loads((presets_dir / f"{pid}.json").read_text(encoding="utf-8"))
+        )
+        assert scenario.preset_id == pid
+        assert len(scenario.events) >= 8
+        assert any(e.is_tbd for e in scenario.events), f"{pid}: TBD 시나리오 이벤트 필요"
+        assert any(e.is_flexible for e in scenario.events), f"{pid}: 유연 일정 시나리오 이벤트 필요"
+        assert any(e.alternative_slots for e in scenario.events), f"{pid}: 회차 변경 시나리오 이벤트 필요"
+        assert sum(1 for e in scenario.events if e.is_major_deadline) >= 3, f"{pid}: 주간 대형 마감 3건 이상 필요"
+        assert all(e.event_id in scenario.default_importance_scores for e in scenario.events)
 
-    assert scenario.preset_id == "december_hell"
-    assert len(scenario.events) >= 8
-    assert any(e.is_tbd for e in scenario.events), "TBD 시나리오 이벤트 필요"
-    assert any(e.is_flexible for e in scenario.events), "유연 일정 이동 시나리오 이벤트 필요"
-    assert any(e.alternative_slots for e in scenario.events), "회차 변경 시나리오 이벤트 필요"
-    assert sum(1 for e in scenario.events if e.is_major_deadline) >= 3, "주간 대형 마감 3건 이상 필요"
-    assert all(e.event_id in scenario.default_importance_scores for e in scenario.events)
 
-
-def test_load_preset_scenario_tool_and_session_store() -> None:
-    """Tool 1(load_preset_scenario) 호출 시 세션 저장소에 정상 적재되어야 한다."""
+def test_load_preset_scenario_tool_alias_and_session_store() -> None:
+    """Tool 1(load_preset_scenario)은 2종 프리셋과 레거시 별칭('december_hell')을 모두 정상 로드해야 한다."""
     clear_all_sessions()
-    result = load_preset_scenario(preset_id="december_hell")
+    res_job = load_preset_scenario(preset_id="jobseeker_hell")
+    res_exam = load_preset_scenario(preset_id="exam_hell")
+    res_alias = load_preset_scenario(preset_id="december_hell")
 
-    sid = result["session_id"]
-    stored = get_session(sid)
+    assert res_job["preset"]["preset_id"] == "jobseeker_hell"
+    assert res_exam["preset"]["preset_id"] == "exam_hell"
+    assert res_alias["preset"]["preset_id"] == "jobseeker_hell"
+    assert set(res_job["available_presets"]) == {"exam_hell", "jobseeker_hell"}
+
+    stored = get_session(res_job["session_id"])
     assert stored is not None
     assert stored.default_origin == "강남역"
-    assert len(stored.events) == len(result["preset"]["events"])
+    assert stored.origin_confirmed is True
+    assert len(stored.events) == len(res_job["preset"]["events"])
 
 
 def test_health_endpoint_and_mcp_tools_registered() -> None:
@@ -80,7 +89,6 @@ def test_health_endpoint_and_mcp_tools_registered() -> None:
     tool_names = {tool.name for tool in tools}
     assert tool_names == {
         "load_preset_scenario",
-        "calc_travel_and_buffer",
         "evaluate_conflicts",
         "optimize_schedule_plan",
         "generate_ics_output",
