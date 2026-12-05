@@ -78,7 +78,7 @@ def test_health_endpoint_and_mcp_tools_registered() -> None:
 
     tools = asyncio.run(mcp.list_tools())
     tool_names = {tool.name for tool in tools}
-    assert {
+    assert tool_names == {
         "load_preset_scenario",
         "calc_travel_and_buffer",
         "evaluate_conflicts",
@@ -86,4 +86,5 @@ def test_health_endpoint_and_mcp_tools_registered() -> None:
         "generate_ics_output",
         "simulate_tbd_impact",
         "generate_dday_briefing",
-    }.issubset(tool_names)
+        "fetch_announcement_url",
+    }

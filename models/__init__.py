@@ -34,6 +34,7 @@ from models.schemas import (
     TransitStepMode,
     TravelEstimate,
     TravelLegEvaluation,
+    UrlFetchResult,
 )
 
 __all__ = [
@@ -70,4 +71,5 @@ __all__ = [
     "TransitStepMode",
     "TravelEstimate",
     "TravelLegEvaluation",
+    "UrlFetchResult",
 ]

@@ -562,6 +562,24 @@ class DdayBriefingReport(BaseModel):
 
 
 # =============================================================================
+# [확장 3] 안전한 공고 URL 본문 추출 스키마
+# =============================================================================
+class UrlFetchResult(BaseModel):
+    """[확장 3] 공개 공고 웹페이지 본문 추출 결과 (실패 시 원문 복붙 안내 포함)."""
+
+    url: str
+    final_url: str = ""
+    ok: bool = False
+    status_code: Optional[int] = None
+    title: str = ""
+    extracted_text: str = ""
+    char_count: int = Field(default=0, ge=0)
+    truncated: bool = False
+    fallback_guide: str = ""
+    error_reason: Optional[str] = None
+
+
+# =============================================================================
 # [F6] 원클릭 데모 프리셋 및 세션 상태 스키마
 # =============================================================================
 class PresetScenario(BaseModel):

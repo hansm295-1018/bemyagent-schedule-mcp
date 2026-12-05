@@ -28,6 +28,7 @@ from services.ics_builder import build_ics_output, parse_ics_text
 from services.planner_engine import optimize_schedule
 from services.session_store import get_session, upsert_session
 from services.tbd_simulator import simulate_tbd_event_impact
+from services.url_fetcher import fetch_announcement_page
 
 PRESETS_DIR = Path(__file__).resolve().parent / "presets"
 
@@ -183,8 +184,9 @@ def optimize_schedule_plan(
     events: Optional[list[dict[str, Any]]] = None,
     default_origin: Optional[str] = None,
     flexible_overrides: Optional[dict[str, bool]] = None,
+    max_taxi_budget_krw: Optional[int] = None,
 ) -> dict[str, Any]:
-    """[F4] 사용자 중요도(1~5점)와 수정 조건을 반영해 Plan A/B 및 4대 해결 레버를 도출합니다."""
+    """[F4/확장 3] 사용자 중요도(1~5점)와 What-If 조건(출발지, 고정/유연, 택시 예산 상한)을 반영해 Plan A/B를 도출합니다."""
     sid, resolved_events, resolved_origin = _resolve_events_and_origin(
         events=events,
         default_origin=default_origin,
@@ -201,6 +203,7 @@ def optimize_schedule_plan(
         importance_scores=normalized_scores,
         default_origin=resolved_origin,
         flexible_overrides=flexible_overrides,
+        max_taxi_budget_krw=max_taxi_budget_krw,
     )
     upsert_session(session_id=sid, optimization_result=result)
     return result.model_dump(mode="json")
@@ -266,6 +269,7 @@ def simulate_tbd_impact(
     importance_scores: Optional[dict[str, int | float | str]] = None,
     assumed_location: Optional[str] = None,
     assumed_duration_minutes: Optional[int] = None,
+    max_taxi_budget_krw: Optional[int] = None,
     events: Optional[list[dict[str, Any]]] = None,
     default_origin: Optional[str] = None,
 ) -> dict[str, Any]:
@@ -289,6 +293,7 @@ def simulate_tbd_impact(
         default_origin=resolved_origin,
         assumed_location=assumed_location,
         assumed_duration_minutes=assumed_duration_minutes,
+        max_taxi_budget_krw=max_taxi_budget_krw,
     )
     return report.model_dump(mode="json")
 
@@ -351,6 +356,20 @@ def generate_dday_briefing(
         travel_legs=legs,
     )
     return report.model_dump(mode="json")
+
+
+# =============================================================================
+# Tool 8: [확장 3] 공개 공고문 URL 본문·표 텍스트 안전 추출 (SSRF 차단)
+# =============================================================================
+@mcp.tool()
+def fetch_announcement_url(
+    url: str,
+    max_chars: int = 10000,
+) -> dict[str, Any]:
+    """[확장 3] 공개 공고 웹페이지 URL에서 일정 추출용 본문·표 텍스트를 안전하게 가져옵니다(차단 시 원문 복붙 안내)."""
+    safe_limit = max(500, min(20000, int(max_chars)))
+    result = fetch_announcement_page(url, max_chars=safe_limit)
+    return result.model_dump(mode="json")
 
 
 # =============================================================================

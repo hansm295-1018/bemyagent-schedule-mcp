@@ -141,6 +141,8 @@ def _evaluate_assignment(
     tasks: Sequence[CandidateTask],
     chosen_map: dict[str, TaskOption],
     travel_lookup: TravelLookupFn,
+    *,
+    max_taxi_budget_krw: Optional[int] = None,
 ) -> Optional[ComponentSolution]:
     """하나의 전체 옵션 배정이 물리적으로 실행 가능한지 검증하고 점수·레버·경고를 집계."""
     kept: list[tuple[CandidateTask, TaskOption]] = []
@@ -238,7 +240,9 @@ def _evaluate_assignment(
                 if slack_transit < TIGHT_SLACK_THRESHOLD_MINUTES:
                     warning_count += 1
             else:
-                # 대중교통 불가 -> 레버 1: 택시 전환 가능 여부 검사
+                # 대중교통 불가 -> 레버 1: 택시 전환 가능 여부 검사 (예산 0원이면 택시 비허용)
+                if max_taxi_budget_krw is not None and max_taxi_budget_krw <= 0:
+                    return None
                 taxi_est = travel_lookup(o_prev.location, o_next.location, dep_avail, True)
                 _, slack_taxi, _, _ = compute_leg_slack_pure(
                     departure_available_at=dep_avail,
@@ -251,6 +255,8 @@ def _evaluate_assignment(
 
                 fare = taxi_est.taxi_fare_krw or 0
                 extra_cost_krw += fare
+                if max_taxi_budget_krw is not None and extra_cost_krw > max_taxi_budget_krw:
+                    return None
                 total_slack_minutes += slack_taxi
                 if slack_taxi < TIGHT_SLACK_THRESHOLD_MINUTES:
                     warning_count += 1
@@ -295,6 +301,7 @@ def solve_component_exact(
     travel_lookup: TravelLookupFn,
     *,
     max_solutions: int = MAX_SOLUTIONS_PER_COMPONENT,
+    max_taxi_budget_krw: Optional[int] = None,
 ) -> list[ComponentSolution]:
     """단일 연결 날짜 컴포넌트에 대해 모든 유효 조합을 결정론적으로 탐색하고 상위 해를 반환."""
     ordered_tasks = sorted(tasks, key=lambda t: t.task_id)
@@ -306,7 +313,12 @@ def solve_component_exact(
 
     def _backtrack(idx: int) -> None:
         if idx == len(ordered_tasks):
-            sol = _evaluate_assignment(ordered_tasks, chosen, travel_lookup)
+            sol = _evaluate_assignment(
+                ordered_tasks,
+                chosen,
+                travel_lookup,
+                max_taxi_budget_krw=max_taxi_budget_krw,
+            )
             if sol is not None:
                 sig = sol.signature()
                 prev = solutions_by_sig.get(sig)
@@ -578,8 +590,10 @@ def optimize_schedule(
     max_taxi_budget_krw: Optional[int] = None,
     map_service: Optional[MapService] = None,
 ) -> OptimizationResult:
-    """사용자 중요도(1~5점)와 수정 조건을 반영해 Plan A / Plan B 및 4대 해결 레버를 도출."""
-    _ = (default_origin, max_taxi_budget_krw)  # max_taxi_budget_krw는 확장 3에서 제약 필터에 연결됨
+    """사용자 중요도(1~5점)와 수정 조건(유연성, 택시 예산 상한)을 반영해 Plan A / Plan B를 도출."""
+    _ = default_origin  # 기준 출발지는 상위 호출자/브리핑과 정합성 유지를 위해 보관
+    if max_taxi_budget_krw is not None and max_taxi_budget_krw < 0:
+        max_taxi_budget_krw = 0
     svc = map_service or get_default_map_service()
     flex_map = flexible_overrides or {}
 
@@ -654,10 +668,15 @@ def optimize_schedule(
     # 2) 연결 날짜 컴포넌트별 정확한 전역 탐색
     components = _group_tasks_into_connected_components(active_tasks)
     comp_solutions: list[list[ComponentSolution]] = [
-        solve_component_exact(comp, memoized_travel) for comp in components
+        solve_component_exact(
+            comp,
+            memoized_travel,
+            max_taxi_budget_krw=max_taxi_budget_krw,
+        )
+        for comp in components
     ]
 
-    # 3) 컴포넌트 해들을 전역 조합으로 결합 (상위 MAX_GLOBAL_PLANS 유지)
+    # 3) 컴포넌트 해들을 전역 조합으로 결합 (상위 MAX_GLOBAL_PLANS 유지, 택시 예산 상한 적용)
     combined: list[ComponentSolution] = [
         ComponentSolution(
             chosen=(),
@@ -675,6 +694,9 @@ def optimize_schedule(
         next_combined: list[ComponentSolution] = []
         for acc in combined:
             for s in sols:
+                merged_cost = acc.extra_cost_krw + s.extra_cost_krw
+                if max_taxi_budget_krw is not None and merged_cost > max_taxi_budget_krw:
+                    continue
                 merged_chosen = tuple(sorted((*acc.chosen, *s.chosen), key=lambda kv: kv[0]))
                 merged_selected = tuple(sorted((*acc.selected_ids, *s.selected_ids)))
                 merged_dropped = tuple(sorted((*acc.dropped_ids, *s.dropped_ids)))
@@ -692,7 +714,7 @@ def optimize_schedule(
                         total_score=acc.total_score + s.total_score,
                         warning_count=acc.warning_count + s.warning_count,
                         total_slack_minutes=acc.total_slack_minutes + s.total_slack_minutes,
-                        extra_cost_krw=acc.extra_cost_krw + s.extra_cost_krw,
+                        extra_cost_krw=merged_cost,
                         levers=merged_levers,
                     )
                 )
@@ -792,18 +814,26 @@ def optimize_schedule(
             b_rationale = f"차선 고득점 대안 ({best_b.total_score}점, 잔여 경고 {best_b.warning_count}건)"
         plan_b = _to_plan_option("Plan B", best_b, b_rationale)
 
+    budget_note = ""
+    if max_taxi_budget_krw is not None:
+        if max_taxi_budget_krw == 0:
+            budget_note = "[조건: 대중교통 전용(택시 예산 0원)] "
+        else:
+            budget_note = f"[조건: 택시 예산 상한 {max_taxi_budget_krw:,}원] "
+
     if plan_b is None:
         comparison_summary = (
-            f"물리적 충돌 없이 모든 핵심 일정을 소화하는 단일 최적안 Plan A({plan_a.total_importance_score}점)가 도출되었습니다."
+            f"{budget_note}물리적 충돌 없이 모든 핵심 일정을 소화하는 단일 최적안 "
+            f"Plan A({plan_a.total_importance_score}점)가 도출되었습니다."
         )
     elif is_tie:
         comparison_summary = (
-            f"중요도 총합 {plan_a.total_importance_score}점 동점안이 존재해 "
+            f"{budget_note}중요도 총합 {plan_a.total_importance_score}점 동점안이 존재해 "
             "경고 수·이동 여유·비용 기준으로 Plan A와 동점 대안 Plan B를 함께 제시합니다."
         )
     else:
         comparison_summary = (
-            f"중요도 최대안 Plan A({plan_a.total_importance_score}점)와 "
+            f"{budget_note}중요도 최대안 Plan A({plan_a.total_importance_score}점)와 "
             f"비용·피로도 트레이드오프 대안 Plan B({plan_b.total_importance_score}점)를 함께 비교 제시합니다."
         )
 
