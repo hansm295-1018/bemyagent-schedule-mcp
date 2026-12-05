@@ -23,6 +23,7 @@ from config import get_settings
 from models.schemas import Event, PresetScenario
 from services.buffer_calc import evaluate_travel_legs
 from services.conflict_engine import diagnose_conflicts
+from services.dday_briefing import build_dday_briefing
 from services.ics_builder import build_ics_output, parse_ics_text
 from services.planner_engine import optimize_schedule
 from services.session_store import get_session, upsert_session
@@ -288,6 +289,66 @@ def simulate_tbd_impact(
         default_origin=resolved_origin,
         assumed_location=assumed_location,
         assumed_duration_minutes=assumed_duration_minutes,
+    )
+    return report.model_dump(mode="json")
+
+
+# =============================================================================
+# Tool 7: [확장 2] D-Day 실행 타임라인 브리핑 + 비용·환불·준비물 감사 + 카톡 공유 요약
+# =============================================================================
+@mcp.tool()
+def generate_dday_briefing(
+    plan_choice: Literal["Plan A", "Plan B"] = "Plan A",
+    session_id: Optional[str] = None,
+    events: Optional[list[dict[str, Any]]] = None,
+    default_origin: Optional[str] = None,
+) -> dict[str, Any]:
+    """[확장 2] 확정 Plan의 날짜별 D-Day 타임라인, 총 비용·환불 마감·준비물 감사, 카카오톡 공유 요약을 생성합니다."""
+    if session_id:
+        state = get_session(session_id)
+        if state is None:
+            raise ValueError(f"session_id='{session_id}' 세션을 찾을 수 없습니다.")
+        origin = default_origin or state.default_origin
+        if events is not None:
+            scheduled = [Event.model_validate(item) for item in events]
+            dropped: list[Event] = []
+            levers = []
+        elif state.optimization_result is not None:
+            plan = (
+                state.optimization_result.plan_b
+                if plan_choice == "Plan B" and state.optimization_result.plan_b is not None
+                else state.optimization_result.plan_a
+            )
+            scheduled = plan.scheduled_events
+            dropped_ids = set(plan.dropped_event_ids)
+            dropped = [e for e in state.events if e.event_id in dropped_ids]
+            levers = plan.applied_levers
+        else:
+            scheduled = state.events
+            dropped = []
+            levers = []
+
+        legs = evaluate_travel_legs(scheduled, default_origin=origin)
+        report = build_dday_briefing(
+            session_id=session_id,
+            plan_label=plan_choice,
+            scheduled_events=scheduled,
+            dropped_events=dropped,
+            travel_legs=legs,
+            applied_levers=levers,
+        )
+        return report.model_dump(mode="json")
+
+    if not events:
+        raise ValueError("session_id 또는 확정 events 목록 중 하나를 반드시 전달해야 합니다.")
+
+    parsed_events = [Event.model_validate(item) for item in events]
+    legs = evaluate_travel_legs(parsed_events, default_origin=default_origin or "강남역")
+    report = build_dday_briefing(
+        session_id="stateless",
+        plan_label=plan_choice,
+        scheduled_events=parsed_events,
+        travel_legs=legs,
     )
     return report.model_dump(mode="json")
 

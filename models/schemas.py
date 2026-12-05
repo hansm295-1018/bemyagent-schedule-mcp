@@ -60,6 +60,8 @@ LeverType = Literal[
     "DROP_BY_PRIORITY",     # 레버 4: 중요도 기반 포기 및 손실 안내
 ]
 TbdImpactStatus = Literal["SAFE", "ADJUSTMENT_NEEDED", "CONFLICT_DROP"]
+TimelineStepType = Literal["DEPART", "ARRIVE", "EVENT", "EXIT_BUFFER", "DEADLINE"]
+AuditAlertType = Literal["REFUND_DEADLINE", "RULE_WARNING", "DROP_LOSS"]
 
 
 _EMPTY_SENTINELS = {"", "null", "none", "n/a", "tbd", "미정", "미확정", "추후공지", "추후 공지"}
@@ -499,6 +501,63 @@ class TbdSimulationReport(BaseModel):
     conflict_drop_slots: list[str] = Field(default_factory=list)
     outcomes: list[TbdSlotOutcome] = Field(default_factory=list)
     recommendation: str = Field(default="")
+    markdown_summary: str = Field(default="")
+
+
+# =============================================================================
+# [확장 2] D-Day 실행 타임라인 · 비용/환불/준비물 감사 스키마
+# =============================================================================
+class TimelineStep(BaseModel):
+    """당일 시간순 행동 브리핑의 개별 단계."""
+
+    time_hhmm: str
+    step_type: TimelineStepType
+    title: str
+    detail: str
+    location: Optional[str] = None
+    kakao_map_url: Optional[str] = None
+
+
+class DayTimeline(BaseModel):
+    """하루 단위 D-Day 행동 시트 및 준비물 체크리스트."""
+
+    date_str: str
+    weekday_ko: str
+    steps: list[TimelineStep] = Field(default_factory=list)
+    checklist_items: list[str] = Field(default_factory=list)
+
+
+class RefundAndRuleAlert(BaseModel):
+    """환불 마감, 회차 변경 신청 기한, 중복지원 금지, 포기 손실 감사 경고."""
+
+    event_id: str
+    title: str
+    alert_type: AuditAlertType
+    deadline_date: Optional[str] = None
+    amount_krw: Optional[int] = Field(default=None, ge=0)
+    message: str
+    citation: str = ""
+
+
+class CostSummary(BaseModel):
+    """확정 일정 기준 예상 지출 및 포기 리스크 비용 집계."""
+
+    confirmed_event_cost_krw: int = Field(default=0, ge=0)
+    estimated_transit_cost_krw: int = Field(default=0, ge=0)
+    applied_taxi_cost_krw: int = Field(default=0, ge=0)
+    total_estimated_cost_krw: int = Field(default=0, ge=0)
+    dropped_event_cost_at_risk_krw: int = Field(default=0, ge=0)
+
+
+class DdayBriefingReport(BaseModel):
+    """[확장 2] D-Day 실행 타임라인, 비용·환불·규정 감사, 카카오톡 공유 요약."""
+
+    session_id: str
+    plan_label: str
+    day_timelines: list[DayTimeline] = Field(default_factory=list)
+    cost_summary: CostSummary
+    alerts: list[RefundAndRuleAlert] = Field(default_factory=list)
+    kakaotalk_share_text: str = Field(default="")
     markdown_summary: str = Field(default="")
 
 

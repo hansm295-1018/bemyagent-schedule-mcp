@@ -85,4 +85,5 @@ def test_health_endpoint_and_mcp_tools_registered() -> None:
         "optimize_schedule_plan",
         "generate_ics_output",
         "simulate_tbd_impact",
+        "generate_dday_briefing",
     }.issubset(tool_names)
