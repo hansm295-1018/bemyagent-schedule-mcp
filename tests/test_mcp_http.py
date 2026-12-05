@@ -65,7 +65,7 @@ def test_mcp_http_initialize_list_and_call_tool() -> None:
                 "method": "tools/call",
                 "params": {
                     "name": "load_preset_scenario",
-                    "arguments": {"preset_id": "jobseeker_hell"},
+                    "arguments": {"preset_id": "jobseeker_hell", "run_diagnosis": False},
                 },
             },
         )
@@ -115,3 +115,37 @@ def test_optional_api_key_middleware_protects_mcp_but_allows_health(
             json={"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
         )
         assert r_bearer.status_code == 200
+
+
+def test_ics_download_endpoint_serves_generated_calendar(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """generate_ics_output 호출 후 GET /downloads/{session_id}/plan_a.ics가 표준 .ics를 반환해야 한다."""
+    import services.map_api as map_api_module
+    from main import generate_ics_output, load_preset_scenario
+    from services.map_api import MapService, TravelCache
+    from services.session_store import clear_all_sessions
+
+    clear_all_sessions()
+    isolated_map = MapService(api_key="", odsay_api_key="", cache=TravelCache(":memory:"))
+    monkeypatch.setattr(map_api_module, "_DEFAULT_SERVICE", isolated_map)
+
+    loaded = load_preset_scenario("jobseeker_hell", session_id="dl_sess", run_diagnosis=False)
+    ics_res = generate_ics_output(
+        plan_choice="Plan A",
+        session_id=loaded["session_id"],
+        include_briefing=False,
+        include_raw_ics=False,
+    )
+    assert "ics_content" not in ics_res
+    assert ics_res["download_path"] == "/downloads/dl_sess/plan_a.ics"
+
+    with TestClient(create_app()) as client:
+        r_dl = client.get(ics_res["download_path"])
+        assert r_dl.status_code == 200
+        assert "text/calendar" in r_dl.headers.get("content-type", "")
+        assert "BEGIN:VCALENDAR" in r_dl.text
+        assert "TZID:Asia/Seoul" in r_dl.text
+
+        r_missing = client.get("/downloads/unknown_sess/plan_a.ics")
+        assert r_missing.status_code == 404

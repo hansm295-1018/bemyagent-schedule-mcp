@@ -89,9 +89,7 @@ def test_whatif_default_origin_change_updates_session_and_briefing(
         max_taxi_budget_krw=0,
     )
     brief = generate_dday_briefing(plan_choice="Plan A", session_id=sid)
-    first_depart = brief["day_timelines"][0]["steps"][0]
-    assert first_depart["step_type"] == "DEPART"
-    assert first_depart["location"] == "판교역"
+    assert brief["first_departure_origin"] == "판교역"
     assert brief["cost_summary"]["applied_taxi_cost_krw"] == 0
 
 

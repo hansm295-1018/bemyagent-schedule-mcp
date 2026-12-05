@@ -58,9 +58,9 @@ def test_both_persona_presets_schema_and_coverage() -> None:
 def test_load_preset_scenario_tool_alias_and_session_store() -> None:
     """Tool 1(load_preset_scenario)은 2종 프리셋과 레거시 별칭('december_hell')을 모두 정상 로드해야 한다."""
     clear_all_sessions()
-    res_job = load_preset_scenario(preset_id="jobseeker_hell")
-    res_exam = load_preset_scenario(preset_id="exam_hell")
-    res_alias = load_preset_scenario(preset_id="december_hell")
+    res_job = load_preset_scenario(preset_id="jobseeker_hell", run_diagnosis=False)
+    res_exam = load_preset_scenario(preset_id="exam_hell", run_diagnosis=False)
+    res_alias = load_preset_scenario(preset_id="december_hell", run_diagnosis=False)
 
     assert res_job["preset"]["preset_id"] == "jobseeker_hell"
     assert res_exam["preset"]["preset_id"] == "exam_hell"
@@ -71,7 +71,7 @@ def test_load_preset_scenario_tool_alias_and_session_store() -> None:
     assert stored is not None
     assert stored.default_origin == "강남역"
     assert stored.origin_confirmed is True
-    assert len(stored.events) == len(res_job["preset"]["events"])
+    assert len(stored.events) == res_job["preset"]["event_count"]
 
 
 def test_health_endpoint_and_mcp_tools_registered() -> None:

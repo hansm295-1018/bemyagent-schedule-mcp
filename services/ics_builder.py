@@ -32,7 +32,7 @@ ICS_UID_DOMAIN = "bemyagent-schedule.local"
 DEFAULT_EMPTY_DTSTAMP_UTC = datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)
 DEFAULT_POINT_EVENT_DURATION_MINUTES = 30
 GOOGLE_CALENDAR_BASE_URL = "https://calendar.google.com/calendar/render"
-MAX_GOOGLE_DETAILS_LEN = 1000
+MAX_GOOGLE_DETAILS_LEN = 80  # 한글 1자=9바이트 퍼센트 인코딩 시 URL 폭증·LLM 토큰 절감
 
 
 def _ensure_kst(dt: datetime) -> datetime:
@@ -173,15 +173,20 @@ def build_checkpoint_entries(
         cp_start = datetime.combine(cp_date, time(9, 0), tzinfo=KST)
         cp_end = datetime.combine(cp_date, time(9, 30), tzinfo=KST)
 
-        desc_lines = [
-            f"[D-{days} 사전 준비 체크포인트]",
-            f"대상 일정: {entry.title} ({target_time_label})",
-        ]
-        if entry.location:
-            desc_lines.append(f"장소: {entry.location}")
+        # 체크포인트 설명에는 장문 이동경로/URL 중복 복사 대신 핵심 대상·유의사항 1줄만 담아 .ics 크기 대폭 축소
+        desc_lines = [f"[D-{days} 준비] {entry.title} ({target_time_label})"]
         if entry.description:
-            desc_lines.append("")
-            desc_lines.append(entry.description)
+            concise_notes = [
+                ln.strip()
+                for ln in entry.description.splitlines()
+                if ln.strip()
+                and not ln.startswith(("권장 출발 시각:", "이동 경로:", "택시 대안:", "카카오맵 길찾기:"))
+            ]
+            if concise_notes:
+                summary_note = " / ".join(concise_notes)
+                if len(summary_note) > 120:
+                    summary_note = summary_note[:117].rstrip() + "..."
+                desc_lines.append(summary_note)
 
         checkpoints.append(
             CalendarEntry(
@@ -450,6 +455,8 @@ def _build_markdown_summary(
     gcal_links: Sequence[GoogleCalendarLink],
     tbd_events: Sequence[Event],
     ics_content: str,
+    embed_ics_in_markdown: bool = True,
+    download_url: Optional[str] = None,
 ) -> str:
     """빌더 채팅 UI에서 바로 확인·클릭·복사할 수 있는 최종 마크다운 출력 조립."""
     link_by_id = {link.event_id: link.url for link in gcal_links}
@@ -480,17 +487,27 @@ def _build_markdown_summary(
             note = ev.tbd_note or "일시·장소 추후 확정"
             lines.append(f"- **{ev.title}**: {note}")
 
-    lines.extend(
-        [
-            "",
-            "### 3. 표준 iCalendar (`.ics`) 일괄 등록 코드",
-            "아래 내용을 `confirmed_schedule.ics`로 저장해 구글·애플·아웃룩 캘린더에 한 번에 가져올 수 있습니다.",
-            "",
-            "```ics",
-            ics_content.strip(),
-            "```",
-        ]
-    )
+    if download_url:
+        lines.extend(
+            [
+                "",
+                "### 3. 표준 iCalendar (`.ics`) 일괄 다운로드",
+                f"- [확정 일정 .ics 다운로드]({download_url}) *(구글·애플·아웃룩 캘린더 일괄 가져오기 지원)*",
+            ]
+        )
+
+    if embed_ics_in_markdown:
+        lines.extend(
+            [
+                "",
+                "### 3. 표준 iCalendar (`.ics`) 일괄 등록 코드" if not download_url else "#### `.ics` 원문 코드",
+                "아래 내용을 `confirmed_schedule.ics`로 저장해 구글·애플·아웃룩 캘린더에 한 번에 가져올 수 있습니다.",
+                "",
+                "```ics",
+                ics_content.strip(),
+                "```",
+            ]
+        )
     return "\n".join(lines)
 
 
@@ -500,6 +517,8 @@ def build_ics_output(
     plan_label: str,
     events: list[Event],
     travel_legs: Optional[list[TravelLegEvaluation]] = None,
+    embed_ics_in_markdown: bool = True,
+    download_url: Optional[str] = None,
 ) -> IcsOutput:
     """확정 일정 목록으로 표준 .ics 텍스트와 구글 캘린더 원클릭 등록 링크 생성."""
     leg_map = _index_travel_legs(travel_legs)
@@ -526,21 +545,28 @@ def build_ics_output(
         calendar_name=f"Be My Agent 확정 일정 ({plan_label})",
     )
 
-    gcal_links = [
-        GoogleCalendarLink(
-            event_id=entry.entry_id,
-            title=entry.title,
-            url=build_google_calendar_url(
+    gcal_links = []
+    for entry in main_entries:
+        # 구글 캘린더 URL에는 장문 원문 출처·이중 인코딩 URL·이동경로를 제외하고 핵심 안내만 담아 URL 폭증 방지
+        concise_gcal_lines = [
+            ln.strip()
+            for ln in entry.description.splitlines()
+            if ln.strip() and not ln.startswith(("카카오맵 길찾기:", "이동 경로:", "원문 출처:"))
+        ]
+        gcal_links.append(
+            GoogleCalendarLink(
+                event_id=entry.entry_id,
                 title=entry.title,
-                start_time=entry.start_time,
-                end_time=entry.end_time,
-                location=entry.location,
-                details=entry.description,
-                is_all_day=entry.is_all_day,
-            ),
+                url=build_google_calendar_url(
+                    title=entry.title,
+                    start_time=entry.start_time,
+                    end_time=entry.end_time,
+                    location=entry.location,
+                    details="\n".join(concise_gcal_lines),
+                    is_all_day=entry.is_all_day,
+                ),
+            )
         )
-        for entry in main_entries
-    ]
 
     safe_plan = re.sub(r"[^A-Za-z0-9]+", "_", plan_label).strip("_").lower() or "plan"
     filename = f"confirmed_schedule_{safe_plan}.ics"
@@ -552,6 +578,8 @@ def build_ics_output(
         gcal_links=gcal_links,
         tbd_events=tbd_events,
         ics_content=ics_content,
+        embed_ics_in_markdown=embed_ics_in_markdown,
+        download_url=download_url,
     )
 
     return IcsOutput(
