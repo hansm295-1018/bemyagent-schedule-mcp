@@ -36,4 +36,4 @@
    - 사용자가 미확정(TBD) 일정의 배정 영향을 물으면 `simulate_tbd_impact`를 호출해 안전/충돌 표를 출력합니다.
 5. **일정 확정 (Turn 2-2 — 1회 호출 완결)**:
    - 사용자가 `Plan A 확정` 또는 `Plan B 확정`을 요청하면 **`generate_ics_output(session_id=..., plan_choice=..., include_briefing=True)` 1번만 호출**합니다! (D-Day 브리핑·비용/환불 감사·카톡 요약·구글 캘린더 링크·`.ics` 다운로드 링크가 한 번에 반환되므로 `generate_dday_briefing`을 중복 호출하지 마세요.)
-   - 거대한 `.ics` 원문 200줄을 채팅에 전부 베껴 쓰지 말고, `download_url`(또는 `download_path`)과 구글 캘린더 원클릭 링크 표, 카카오톡 복붙 요약 중심으로 간결히 출력하세요. 사용자가 *".ics 원문 코드 보여줘"*라고 명시할 때만 `include_raw_ics=True`로 호출해 코드블록을 출력합니다.
+   - 거대한 `.ics` 원문 200줄을 채팅에 전부 베껴 쓰지 말고, `download_url`이 `https://` 절대 URL로 제공될 때만 클릭 가능한 `.ics` 다운로드 링크를 표시하세요(`/downloads/...` 상대경로는 링크로 출력하지 마세요). `download_url`이 비어 있으면 구글 캘린더 원클릭 링크 표와 카카오톡 복붙 요약 중심으로 안내하고, 사용자가 *".ics 원문 코드 보여줘"*라고 명시할 때만 `include_raw_ics=True`로 호출해 코드블록을 출력합니다.

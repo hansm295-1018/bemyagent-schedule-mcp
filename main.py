@@ -154,8 +154,9 @@ def _plan_slug(plan_label: str) -> str:
 def _build_download_urls(session_id: str, plan_slug: str) -> tuple[str, Optional[str]]:
     download_path = f"/downloads/{session_id}/{plan_slug}.ics"
     base = get_settings().public_base_url.strip().rstrip("/")
-    download_url = f"{base}{download_path}" if base else None
-    return download_path, download_url
+    if base.startswith(("http://", "https://")):
+        return download_path, f"{base}{download_path}"
+    return download_path, None
 
 
 # =============================================================================
@@ -337,7 +338,7 @@ def generate_ics_output(
             events=target_events,
             travel_legs=updated_legs,
             embed_ics_in_markdown=False,
-            download_url=download_url or download_path,
+            download_url=download_url,
         )
         upsert_session(session_id=session_id, generated_ics=(slug, output.ics_content))
 
@@ -566,6 +567,9 @@ async def health_check(_request: Request) -> JSONResponse:
             "kakao_api_configured": bool(settings.kakao_rest_api_key.strip()),
             "odsay_api_configured": bool(settings.odsay_api_key.strip()),
             "mcp_auth_enabled": bool(settings.mcp_api_key.strip()),
+            "public_download_enabled": settings.public_base_url.strip().startswith(
+                ("http://", "https://")
+            ),
         }
     )
 
@@ -612,6 +616,6 @@ if __name__ == "__main__":
     uvicorn.run(
         "main:app",
         host=settings.mcp_host,
-        port=settings.mcp_port,
+        port=settings.effective_port,
         reload=False,
     )
