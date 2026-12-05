@@ -84,4 +84,7 @@ def test_health_endpoint_and_mcp_tools_registered() -> None:
         "evaluate_conflicts",
         "optimize_schedule_plan",
         "generate_ics_output",
+        "simulate_tbd_impact",
+        "generate_dday_briefing",
+        "fetch_announcement_url",
     }

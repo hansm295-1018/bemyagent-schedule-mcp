@@ -59,6 +59,9 @@ LeverType = Literal[
     "CHANGE_ROUND",         # 레버 3: 대체 회차(alternative_slots)로 변경
     "DROP_BY_PRIORITY",     # 레버 4: 중요도 기반 포기 및 손실 안내
 ]
+TbdImpactStatus = Literal["SAFE", "ADJUSTMENT_NEEDED", "CONFLICT_DROP"]
+TimelineStepType = Literal["DEPART", "ARRIVE", "EVENT", "EXIT_BUFFER", "DEADLINE"]
+AuditAlertType = Literal["REFUND_DEADLINE", "RULE_WARNING", "DROP_LOSS"]
 
 
 _EMPTY_SENTINELS = {"", "null", "none", "n/a", "tbd", "미정", "미확정", "추후공지", "추후 공지"}
@@ -454,6 +457,126 @@ class IcsOutput(BaseModel):
     ics_content: str = Field(..., description="RFC 5545 표준 iCalendar(.ics) 텍스트")
     google_calendar_links: list[GoogleCalendarLink] = Field(default_factory=list)
     markdown_summary: str = Field(default="")
+
+
+# =============================================================================
+# [확장 1] TBD 스트레스 시뮬레이션 스키마
+# =============================================================================
+class TbdSlotOutcome(BaseModel):
+    """미확정(TBD) 일정이 특정 날짜·시간대에 배정되었을 때의 시뮬레이션 결과."""
+
+    date_str: str
+    slot_label: str
+    start_time: datetime
+    end_time: datetime
+    status: TbdImpactStatus = Field(..., description="SAFE | ADJUSTMENT_NEEDED | CONFLICT_DROP")
+    total_importance_score: int = Field(..., ge=0)
+    ideal_importance_score: int = Field(..., ge=0)
+    score_loss: int = Field(..., ge=0)
+    dropped_event_ids: list[str] = Field(default_factory=list)
+    added_levers: list[ResolutionLever] = Field(default_factory=list)
+    extra_cost_krw: int = Field(default=0, ge=0)
+    summary: str
+
+    @field_validator("start_time", "end_time", mode="after")
+    @classmethod
+    def ensure_kst(cls, v: datetime) -> datetime:
+        normalized = _normalize_kst(v)
+        assert normalized is not None
+        return normalized
+
+
+class TbdSimulationReport(BaseModel):
+    """미확정(TBD) 일정 추정 기간 전체에 대한 날짜·시간대별 스트레스 테스트 리포트."""
+
+    session_id: str
+    tbd_event_id: str
+    tbd_title: str
+    window_start: date
+    window_end: date
+    assumed_location: str
+    assumed_duration_minutes: int = Field(..., ge=1)
+    safe_slots: list[str] = Field(default_factory=list)
+    adjustment_slots: list[str] = Field(default_factory=list)
+    conflict_drop_slots: list[str] = Field(default_factory=list)
+    outcomes: list[TbdSlotOutcome] = Field(default_factory=list)
+    recommendation: str = Field(default="")
+    markdown_summary: str = Field(default="")
+
+
+# =============================================================================
+# [확장 2] D-Day 실행 타임라인 · 비용/환불/준비물 감사 스키마
+# =============================================================================
+class TimelineStep(BaseModel):
+    """당일 시간순 행동 브리핑의 개별 단계."""
+
+    time_hhmm: str
+    step_type: TimelineStepType
+    title: str
+    detail: str
+    location: Optional[str] = None
+    kakao_map_url: Optional[str] = None
+
+
+class DayTimeline(BaseModel):
+    """하루 단위 D-Day 행동 시트 및 준비물 체크리스트."""
+
+    date_str: str
+    weekday_ko: str
+    steps: list[TimelineStep] = Field(default_factory=list)
+    checklist_items: list[str] = Field(default_factory=list)
+
+
+class RefundAndRuleAlert(BaseModel):
+    """환불 마감, 회차 변경 신청 기한, 중복지원 금지, 포기 손실 감사 경고."""
+
+    event_id: str
+    title: str
+    alert_type: AuditAlertType
+    deadline_date: Optional[str] = None
+    amount_krw: Optional[int] = Field(default=None, ge=0)
+    message: str
+    citation: str = ""
+
+
+class CostSummary(BaseModel):
+    """확정 일정 기준 예상 지출 및 포기 리스크 비용 집계."""
+
+    confirmed_event_cost_krw: int = Field(default=0, ge=0)
+    estimated_transit_cost_krw: int = Field(default=0, ge=0)
+    applied_taxi_cost_krw: int = Field(default=0, ge=0)
+    total_estimated_cost_krw: int = Field(default=0, ge=0)
+    dropped_event_cost_at_risk_krw: int = Field(default=0, ge=0)
+
+
+class DdayBriefingReport(BaseModel):
+    """[확장 2] D-Day 실행 타임라인, 비용·환불·규정 감사, 카카오톡 공유 요약."""
+
+    session_id: str
+    plan_label: str
+    day_timelines: list[DayTimeline] = Field(default_factory=list)
+    cost_summary: CostSummary
+    alerts: list[RefundAndRuleAlert] = Field(default_factory=list)
+    kakaotalk_share_text: str = Field(default="")
+    markdown_summary: str = Field(default="")
+
+
+# =============================================================================
+# [확장 3] 안전한 공고 URL 본문 추출 스키마
+# =============================================================================
+class UrlFetchResult(BaseModel):
+    """[확장 3] 공개 공고 웹페이지 본문 추출 결과 (실패 시 원문 복붙 안내 포함)."""
+
+    url: str
+    final_url: str = ""
+    ok: bool = False
+    status_code: Optional[int] = None
+    title: str = ""
+    extracted_text: str = ""
+    char_count: int = Field(default=0, ge=0)
+    truncated: bool = False
+    fallback_guide: str = ""
+    error_reason: Optional[str] = None
 
 
 # =============================================================================
