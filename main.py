@@ -26,6 +26,7 @@ from services.conflict_engine import diagnose_conflicts
 from services.ics_builder import build_ics_output, parse_ics_text
 from services.planner_engine import optimize_schedule
 from services.session_store import get_session, upsert_session
+from services.tbd_simulator import simulate_tbd_event_impact
 
 PRESETS_DIR = Path(__file__).resolve().parent / "presets"
 
@@ -252,6 +253,43 @@ def generate_ics_output(
         travel_legs=None,
     )
     return output.model_dump(mode="json")
+
+
+# =============================================================================
+# Tool 6: [확장 1] 미확정(TBD) 일정 날짜·시간대별 스트레스 시뮬레이션
+# =============================================================================
+@mcp.tool()
+def simulate_tbd_impact(
+    session_id: Optional[str] = None,
+    tbd_event_id: Optional[str] = None,
+    importance_scores: Optional[dict[str, int | float | str]] = None,
+    assumed_location: Optional[str] = None,
+    assumed_duration_minutes: Optional[int] = None,
+    events: Optional[list[dict[str, Any]]] = None,
+    default_origin: Optional[str] = None,
+) -> dict[str, Any]:
+    """[확장 1] 미확정(TBD) 일정이 추정 기간의 각 날짜·오전/오후에 배정될 때의 충돌·손실·안전 시간대를 시뮬레이션합니다."""
+    sid, resolved_events, resolved_origin = _resolve_events_and_origin(
+        events=events,
+        default_origin=default_origin,
+        session_id=session_id,
+    )
+    normalized_scores: dict[str, int] = {}
+    for k, v in (importance_scores or {}).items():
+        if v is None or v == "":
+            continue
+        normalized_scores[k] = max(1, min(5, int(round(float(v)))))
+
+    report = simulate_tbd_event_impact(
+        session_id=sid,
+        events=resolved_events,
+        tbd_event_id=tbd_event_id,
+        importance_scores=normalized_scores,
+        default_origin=resolved_origin,
+        assumed_location=assumed_location,
+        assumed_duration_minutes=assumed_duration_minutes,
+    )
+    return report.model_dump(mode="json")
 
 
 # =============================================================================

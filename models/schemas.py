@@ -59,6 +59,7 @@ LeverType = Literal[
     "CHANGE_ROUND",         # 레버 3: 대체 회차(alternative_slots)로 변경
     "DROP_BY_PRIORITY",     # 레버 4: 중요도 기반 포기 및 손실 안내
 ]
+TbdImpactStatus = Literal["SAFE", "ADJUSTMENT_NEEDED", "CONFLICT_DROP"]
 
 
 _EMPTY_SENTINELS = {"", "null", "none", "n/a", "tbd", "미정", "미확정", "추후공지", "추후 공지"}
@@ -453,6 +454,51 @@ class IcsOutput(BaseModel):
     checkpoint_count: int = Field(..., ge=0)
     ics_content: str = Field(..., description="RFC 5545 표준 iCalendar(.ics) 텍스트")
     google_calendar_links: list[GoogleCalendarLink] = Field(default_factory=list)
+    markdown_summary: str = Field(default="")
+
+
+# =============================================================================
+# [확장 1] TBD 스트레스 시뮬레이션 스키마
+# =============================================================================
+class TbdSlotOutcome(BaseModel):
+    """미확정(TBD) 일정이 특정 날짜·시간대에 배정되었을 때의 시뮬레이션 결과."""
+
+    date_str: str
+    slot_label: str
+    start_time: datetime
+    end_time: datetime
+    status: TbdImpactStatus = Field(..., description="SAFE | ADJUSTMENT_NEEDED | CONFLICT_DROP")
+    total_importance_score: int = Field(..., ge=0)
+    ideal_importance_score: int = Field(..., ge=0)
+    score_loss: int = Field(..., ge=0)
+    dropped_event_ids: list[str] = Field(default_factory=list)
+    added_levers: list[ResolutionLever] = Field(default_factory=list)
+    extra_cost_krw: int = Field(default=0, ge=0)
+    summary: str
+
+    @field_validator("start_time", "end_time", mode="after")
+    @classmethod
+    def ensure_kst(cls, v: datetime) -> datetime:
+        normalized = _normalize_kst(v)
+        assert normalized is not None
+        return normalized
+
+
+class TbdSimulationReport(BaseModel):
+    """미확정(TBD) 일정 추정 기간 전체에 대한 날짜·시간대별 스트레스 테스트 리포트."""
+
+    session_id: str
+    tbd_event_id: str
+    tbd_title: str
+    window_start: date
+    window_end: date
+    assumed_location: str
+    assumed_duration_minutes: int = Field(..., ge=1)
+    safe_slots: list[str] = Field(default_factory=list)
+    adjustment_slots: list[str] = Field(default_factory=list)
+    conflict_drop_slots: list[str] = Field(default_factory=list)
+    outcomes: list[TbdSlotOutcome] = Field(default_factory=list)
+    recommendation: str = Field(default="")
     markdown_summary: str = Field(default="")
 
 

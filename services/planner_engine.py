@@ -575,10 +575,11 @@ def optimize_schedule(
     importance_scores: dict[str, int],
     default_origin: str = "강남역",
     flexible_overrides: Optional[dict[str, bool]] = None,
+    max_taxi_budget_krw: Optional[int] = None,
     map_service: Optional[MapService] = None,
 ) -> OptimizationResult:
     """사용자 중요도(1~5점)와 수정 조건을 반영해 Plan A / Plan B 및 4대 해결 레버를 도출."""
-    _ = default_origin  # 기준 출발지는 추후 확장·로깅용으로 시그니처 유지
+    _ = (default_origin, max_taxi_budget_krw)  # max_taxi_budget_krw는 확장 3에서 제약 필터에 연결됨
     svc = map_service or get_default_map_service()
     flex_map = flexible_overrides or {}
 
