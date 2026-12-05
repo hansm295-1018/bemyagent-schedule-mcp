@@ -197,3 +197,81 @@ def test_ics_download_markdown_omits_relative_link_and_uses_public_base_url(
         r_health = client.get("/health")
         assert r_health.status_code == 200
         assert r_health.json()["public_download_enabled"] is True
+
+
+def test_mcp_http_freeform_schedule_and_response_size_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """실제 HTTP POST /mcp에서 자유 일정 호출이 성공하고, 모든 도구 응답이 빌더 잘림 안전선(5,500자) 이하야 한다."""
+    import services.map_api as map_api_module
+    from main import (
+        evaluate_conflicts,
+        generate_dday_briefing,
+        generate_ics_output,
+        load_preset_scenario,
+        optimize_schedule_plan,
+        simulate_tbd_impact,
+    )
+    from services.map_api import MapService, TravelCache
+    from services.session_store import clear_all_sessions
+
+    clear_all_sessions()
+    isolated_map = MapService(api_key="", odsay_api_key="", cache=TravelCache(":memory:"))
+    monkeypatch.setattr(map_api_module, "_DEFAULT_SERVICE", isolated_map)
+
+    # 1) HTTP /mcp로 자유 일정(event_id, category 생략) 호출 검증
+    with TestClient(create_app()) as client:
+        r_call = client.post(
+            "/mcp",
+            headers=MCP_HEADERS,
+            json={
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "evaluate_conflicts",
+                    "arguments": {
+                        "default_origin": "강남역",
+                        "events": [
+                            {
+                                "title": "팀 회의",
+                                "start_time": "2026-12-06T14:00:00",
+                                "end_time": "2026-12-06T15:00:00",
+                                "location": "강남역",
+                                "is_flexible": False,
+                                "importance_score": 5,
+                            },
+                            {
+                                "title": "클라이언트 미팅",
+                                "start_time": "2026-12-06T15:10:00",
+                                "end_time": "2026-12-06T16:10:00",
+                                "location": "판교역",
+                                "is_flexible": True,
+                                "importance_score": 3,
+                            },
+                        ],
+                    },
+                },
+            },
+        )
+        assert r_call.status_code == 200
+        body = _parse_sse_or_json(r_call)
+        payload = json.loads(body["result"]["content"][0]["text"])
+        assert payload.get("ok") is not False
+        assert payload["impossible_count"] == 1
+
+    # 2) 대형 프리셋 기준 모든 기본 도구 응답이 5,500자 이하인지 가드 검증
+    for pid in ("jobseeker_hell", "exam_hell"):
+        loaded = load_preset_scenario(pid, session_id=f"guard_{pid}")
+        sid = loaded["session_id"]
+        scores = loaded["preset"]["default_importance_scores"]
+        responses = [
+            loaded,
+            evaluate_conflicts(session_id=sid),
+            optimize_schedule_plan(importance_scores=scores, session_id=sid),
+            simulate_tbd_impact(session_id=sid),
+            generate_ics_output(plan_choice="Plan A", session_id=sid),
+            generate_dday_briefing(plan_choice="Plan A", session_id=sid),
+        ]
+        for resp in responses:
+            assert len(json.dumps(resp, ensure_ascii=False)) < 5500

@@ -560,12 +560,18 @@ def build_ics_output(
 
     gcal_links = []
     for entry in main_entries:
-        # 구글 캘린더 URL에는 장문 원문 출처·이중 인코딩 URL·이동경로를 제외하고 핵심 안내만 담아 URL 폭증 방지
-        concise_gcal_lines = [
-            ln.strip()
-            for ln in entry.description.splitlines()
-            if ln.strip() and not ln.startswith(("카카오맵 길찾기:", "이동 경로:", "원문 출처:"))
-        ]
+        # 구글 캘린더 URL은 한글 퍼센트 인코딩(1자=9바이트) 폭증과 빌더 응답 잘림을 막기 위해
+        # 권장 출발·입실 마감 핵심 시각만 간결히 담고, 전체 상세 설명은 .ics 파일 본문에 유지합니다.
+        gcal_parts: list[str] = []
+        if entry.recommended_departure_at is not None:
+            gcal_parts.append(f"출발 {entry.recommended_departure_at.strftime('%H:%M')}")
+        for ln in entry.description.splitlines():
+            s_ln = ln.strip()
+            if s_ln.startswith("입실 마감:"):
+                hhmm_match = re.search(r"(\d{2}:\d{2})", s_ln)
+                if hhmm_match:
+                    gcal_parts.append(f"입실 {hhmm_match.group(1)}")
+                break
         gcal_links.append(
             GoogleCalendarLink(
                 event_id=entry.entry_id,
@@ -575,7 +581,7 @@ def build_ics_output(
                     start_time=entry.start_time,
                     end_time=entry.end_time,
                     location=entry.location,
-                    details="\n".join(concise_gcal_lines),
+                    details=" | ".join(gcal_parts),
                     is_all_day=entry.is_all_day,
                 ),
             )

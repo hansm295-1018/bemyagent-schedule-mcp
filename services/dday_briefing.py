@@ -191,70 +191,70 @@ def _build_briefing_markdown(
     alerts: Sequence[RefundAndRuleAlert],
     kakaotalk_share_text: str,
 ) -> str:
-    """D-Day 타임라인·비용 감사·환불/규정 경고·카카오톡 공유 블록 마크다운 조립."""
-    step_tag = {
-        "DEPART": "출발",
-        "ARRIVE": "도착 목표",
-        "EVENT": "본 일정",
-        "EXIT_BUFFER": "이탈 버퍼",
-        "DEADLINE": "온라인 마감",
-    }
-
+    """D-Day 타임라인·비용 감사·환불/규정 경고·카카오톡 공유 블록을 빌더 잘림 방지 크기로 조립."""
     lines: list[str] = [
-        f"## D-Day 실행 타임라인 브리핑 및 비용·규정 감사 ({plan_label})",
-        "",
-        "### 1. 총 예상 지출 및 비용 감사",
-        "| 항목 | 금액 |",
-        "|---|---:|",
-        f"| 확정 일정 응시료·비용 합계 | {cost_summary.confirmed_event_cost_krw:,}원 |",
-        f"| 예상 대중교통비 합계 | {cost_summary.estimated_transit_cost_krw:,}원 |",
-        f"| 택시 전환 추가 비용 합계 | {cost_summary.applied_taxi_cost_krw:,}원 |",
-        f"| **총 예상 지출** | **{cost_summary.total_estimated_cost_krw:,}원** |",
+        f"## D-Day 실행 브리핑 및 비용·규정 감사 ({plan_label})",
+        (
+            f"- **총 예상 지출**: **{cost_summary.total_estimated_cost_krw:,}원** "
+            f"(응시료 {cost_summary.confirmed_event_cost_krw:,}원 + "
+            f"대중교통 {cost_summary.estimated_transit_cost_krw:,}원 + "
+            f"택시 {cost_summary.applied_taxi_cost_krw:,}원)"
+        ),
     ]
     if cost_summary.dropped_event_cost_at_risk_krw > 0:
         lines.append(
-            f"| *(참고) 포기 일정 환불 확인 필요 금액* | *{cost_summary.dropped_event_cost_at_risk_krw:,}원* |"
+            f"- **포기 일정 환불 확인 금액**: {cost_summary.dropped_event_cost_at_risk_krw:,}원"
         )
 
-    lines.extend(["", "### 2. 날짜별 D-Day 행동 시트"])
+    lines.extend(["", "### 1. 날짜별 D-Day 타임라인 *(퇴실·정리 버퍼 10분 반영)*"])
     for day in day_timelines:
-        lines.append(f"#### {day.date_str} ({day.weekday_ko})")
-        if day.checklist_items:
-            lines.append(f"- **필수 준비물**: {', '.join(day.checklist_items)}")
-        lines.extend(
-            [
-                "| 시각 | 단계 | 내용 | 장소 / 링크 |",
-                "|---|---|---|---|",
-            ]
-        )
-        for st in day.steps:
-            place_parts: list[str] = []
-            if st.location:
-                place_parts.append(st.location)
-            if st.kakao_map_url:
-                place_parts.append(f"[카카오맵]({st.kakao_map_url})")
-            place_txt = " · ".join(place_parts) if place_parts else "-"
+        chk = f" · 준비물: {', '.join(day.checklist_items)}" if day.checklist_items else ""
+        lines.append(f"#### {day.date_str} ({day.weekday_ko}){chk}")
+        lines.extend(["| 시각 | 내용 | 경로/장소 |", "|---|---|---|"])
+
+        steps = day.steps
+        idx = 0
+        while idx < len(steps):
+            st = steps[idx]
+            if st.step_type == "EXIT_BUFFER":
+                idx += 1
+                continue
+            if st.step_type == "DEPART":
+                arrive_txt = ""
+                if idx + 1 < len(steps) and steps[idx + 1].step_type == "ARRIVE":
+                    arrive_txt = f"→{steps[idx + 1].time_hhmm} 도착목표"
+                    idx += 2
+                else:
+                    idx += 1
+                compact_detail = re.sub(
+                    r"\s*\(거리 기반 추정 · 상세 노선은 카카오맵 링크 확인\)", "", st.detail
+                )
+                compact_detail = re.sub(r"\s*\(총 \d+분\)$", "", compact_detail)
+                link_txt = f"[카카오맵]({st.kakao_map_url})" if st.kakao_map_url else (st.location or "-")
+                lines.append(
+                    f"| `{st.time_hhmm}` | **출발{arrive_txt}** {compact_detail} | {link_txt} |"
+                )
+                continue
+            if st.step_type == "ARRIVE":
+                idx += 1
+                continue
+            tag = "마감" if st.step_type == "DEADLINE" else "일정"
+            # 준비물은 날짜 헤더에 이미 표시하므로 본 일정 행에서는 시간 범위/핵심 메모만 간결히 표기
+            short_detail = re.sub(r"\s*\|\s*준비물:.*$", "", st.detail).strip()
+            detail_part = f" ({short_detail})" if short_detail else ""
             lines.append(
-                f"| `{st.time_hhmm}` | **{step_tag[st.step_type]}** | {st.title} — {st.detail} | {place_txt} |"
+                f"| `{st.time_hhmm}` | **{tag}** {st.title}{detail_part} | {st.location or '-'} |"
             )
+            idx += 1
         lines.append("")
 
     if alerts:
-        lines.append("### 3. 환불 마감 · 사전 신청 · 규정 리스크 감사")
+        lines.append("### 2. 환불 마감 · 규정 감사")
         for a in alerts:
-            cite = f" *(근거: {a.citation})*" if a.citation else ""
-            lines.append(f"- `[{a.alert_type}]` **{a.title}**: {a.message}{cite}")
-        lines.append("")
+            lines.append(f"- `[{a.alert_type}]` **{a.title}**: {a.message}")
 
-    lines.extend(
-        [
-            "### 4. 카카오톡 '나에게 보내기' 복붙 요약",
-            "```text",
-            kakaotalk_share_text,
-            "```",
-        ]
-    )
-    return "\n".join(lines)
+    _ = kakaotalk_share_text  # 상위 JSON의 kakaotalk_share_text 필드로 단독 반환해 중복 제거
+    return "\n".join(lines).strip()
 
 
 def build_dday_briefing(

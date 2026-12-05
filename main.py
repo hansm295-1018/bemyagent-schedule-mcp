@@ -18,13 +18,14 @@ from typing import Any, Literal, Optional
 
 import uvicorn
 from mcp.server.mcpserver import MCPServer
+from pydantic import BaseModel, ValidationError
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from config import get_settings
-from models.schemas import ConflictReport, Event, PlanOption, PresetScenario
+from models.schemas import ConflictReport, Event, EventInput, PlanOption, PresetScenario
 from services.buffer_calc import evaluate_travel_legs
 from services.conflict_engine import diagnose_conflicts
 from services.dday_briefing import build_dday_briefing
@@ -58,17 +59,109 @@ def _merge_events_dedup(base: list[Event], extra: list[Event]) -> list[Event]:
     return merged
 
 
+def _parse_event_inputs(
+    events: Optional[list[EventInput] | list[dict[str, Any]] | str],
+) -> Optional[list[Event]]:
+    """MCP 도구로 들어온 EventInput·dict·JSON 문자열 배열을 결정론적 `Event` 목록으로 변환."""
+    if events is None:
+        return None
+    raw_items: Any = events
+    if isinstance(raw_items, str):
+        stripped = raw_items.strip()
+        if not stripped:
+            return []
+        raw_items = json.loads(stripped)
+    if isinstance(raw_items, dict):
+        raw_items = [raw_items]
+    if not isinstance(raw_items, list):
+        raise ValueError("events 파라미터는 일정 객체 배열(list)이어야 합니다.")
+
+    parsed: list[Event] = []
+    for item in raw_items:
+        if isinstance(item, Event):
+            parsed.append(item)
+        elif isinstance(item, BaseModel):
+            parsed.append(Event.model_validate(item.model_dump()))
+        else:
+            parsed.append(Event.model_validate(item))
+    return parsed
+
+
+def _resolve_event_key(raw_key: str, events: list[Event]) -> Optional[str]:
+    """importance_scores / flexible_overrides 키가 event_id 또는 일정명(title)이어도 정확히 매칭."""
+    key = raw_key.strip()
+    if not key:
+        return None
+    id_set = {ev.event_id for ev in events}
+    if key in id_set:
+        return key
+    exact_title = [ev.event_id for ev in events if ev.title.strip() == key]
+    if len(exact_title) == 1:
+        return exact_title[0]
+    lower_key = key.lower()
+    partial = [ev.event_id for ev in events if lower_key in ev.title.lower()]
+    if len(partial) == 1:
+        return partial[0]
+    return key
+
+
+def _build_importance_scores(
+    raw_scores: Optional[dict[str, int | float | str]],
+    events: list[Event],
+) -> dict[str, int]:
+    """일정에 내장된 importance_score와 사용자 전달 importance_scores(ID 또는 제목 키)를 병합."""
+    merged: dict[str, int] = {}
+    for ev in events:
+        if ev.importance_score is not None:
+            merged[ev.event_id] = max(1, min(5, int(ev.importance_score)))
+    for raw_k, raw_v in (raw_scores or {}).items():
+        if raw_v is None or raw_v == "":
+            continue
+        target_id = _resolve_event_key(str(raw_k), events)
+        if not target_id:
+            continue
+        merged[target_id] = max(1, min(5, int(round(float(raw_v)))))
+    return merged
+
+
+def _build_flexible_overrides(
+    raw_overrides: Optional[dict[str, bool]],
+    events: list[Event],
+) -> Optional[dict[str, bool]]:
+    if not raw_overrides:
+        return None
+    mapped: dict[str, bool] = {}
+    for raw_k, raw_v in raw_overrides.items():
+        target_id = _resolve_event_key(str(raw_k), events)
+        if target_id:
+            mapped[target_id] = bool(raw_v)
+    return mapped or None
+
+
+def _tool_error_payload(tool_name: str, exc: Exception) -> dict[str, Any]:
+    """카카오 빌더가 예외 메시지를 숨기지 않도록 구조화 JSON 오류를 반환해 LLM 자가 보정을 지원."""
+    return {
+        "ok": False,
+        "tool": tool_name,
+        "error": str(exc),
+        "hint": (
+            "events 항목 예시: "
+            '[{"title": "팀 회의", "start_time": "2026-12-06T14:00:00", '
+            '"end_time": "2026-12-06T15:00:00", "location": "강남역", '
+            '"is_flexible": false, "importance_score": 5}]'
+        ),
+    }
+
+
 def _resolve_events_and_origin(
     *,
-    events: Optional[list[dict[str, Any]]],
+    events: Optional[list[EventInput] | list[dict[str, Any]] | str],
     default_origin: Optional[str],
     session_id: Optional[str],
     existing_ics_text: Optional[str] = None,
 ) -> tuple[str, list[Event], str, bool]:
     """session_id, 직접 전달된 events, 기존 캘린더(.ics) 텍스트에서 Event 목록·출발지·확정여부를 복원."""
-    parsed_events: Optional[list[Event]] = None
-    if events is not None:
-        parsed_events = [Event.model_validate(item) for item in events]
+    parsed_events = _parse_event_inputs(events)
 
     ics_events: list[Event] = []
     if existing_ics_text and existing_ics_text.strip():
@@ -109,7 +202,7 @@ def _resolve_events_and_origin(
 
 
 def _compact_conflict_report(report: ConflictReport) -> dict[str, Any]:
-    """LLM 응답 토큰 절감을 위해 거대한 raw 좌표/구간 배열을 제외한 경량 충돌 리포트 직렬화."""
+    """카카오 빌더 응답 잘림 방지: markdown_summary와 중복되는 문구·raw 좌표 배열을 제외한 경량 리포트."""
     return {
         "session_id": report.session_id,
         "default_origin": report.default_origin,
@@ -124,7 +217,6 @@ def _compact_conflict_report(report: ConflictReport) -> dict[str, Any]:
                 "severity": c.severity,
                 "reason_code": c.reason_code,
                 "event_ids": c.event_ids,
-                "summary": c.summary,
             }
             for c in report.conflicts
         ],
@@ -221,28 +313,34 @@ def load_preset_scenario(
 # =============================================================================
 @mcp.tool()
 def evaluate_conflicts(
-    events: Optional[list[dict[str, Any]]] = None,
+    events: Optional[list[EventInput]] = None,
     default_origin: Optional[str] = None,
     session_id: Optional[str] = None,
     existing_ics_text: Optional[str] = None,
 ) -> dict[str, Any]:
-    """[F2+F3 통합] 공고문 일정과 선택적 기존 .ics 캘린더를 합쳐 이동시간·버퍼(Slack)·3단계 충돌·과밀·TBD 진단을 한 번에 수행합니다."""
-    sid, resolved_events, resolved_origin, origin_confirmed = _resolve_events_and_origin(
-        events=events,
-        default_origin=default_origin,
-        session_id=session_id,
-        existing_ics_text=existing_ics_text,
-    )
-    legs = evaluate_travel_legs(resolved_events, default_origin=resolved_origin)
-    report = diagnose_conflicts(
-        session_id=sid,
-        events=resolved_events,
-        travel_legs=legs,
-        default_origin=resolved_origin,
-        origin_confirmed=origin_confirmed,
-    )
-    upsert_session(session_id=sid, travel_legs=legs, conflict_report=report)
-    return _compact_conflict_report(report)
+    """[F2+F3 통합] 일정 목록과 선택적 .ics 캘린더의 이동시간·버퍼(Slack)·3단계 충돌·과밀·TBD를 진단합니다.
+
+    events 각 항목에는 title, start_time(ISO KST), end_time, location, is_flexible, importance_score를 넣으면 되며 event_id와 category는 생략 가능합니다.
+    """
+    try:
+        sid, resolved_events, resolved_origin, origin_confirmed = _resolve_events_and_origin(
+            events=events,
+            default_origin=default_origin,
+            session_id=session_id,
+            existing_ics_text=existing_ics_text,
+        )
+        legs = evaluate_travel_legs(resolved_events, default_origin=resolved_origin)
+        report = diagnose_conflicts(
+            session_id=sid,
+            events=resolved_events,
+            travel_legs=legs,
+            default_origin=resolved_origin,
+            origin_confirmed=origin_confirmed,
+        )
+        upsert_session(session_id=sid, travel_legs=legs, conflict_report=report)
+        return _compact_conflict_report(report)
+    except (ValidationError, ValueError) as exc:
+        return _tool_error_payload("evaluate_conflicts", exc)
 
 
 # =============================================================================
@@ -250,150 +348,165 @@ def evaluate_conflicts(
 # =============================================================================
 @mcp.tool()
 def optimize_schedule_plan(
-    importance_scores: dict[str, int | float | str],
+    importance_scores: Optional[dict[str, int | float | str]] = None,
     session_id: Optional[str] = None,
-    events: Optional[list[dict[str, Any]]] = None,
+    events: Optional[list[EventInput]] = None,
     default_origin: Optional[str] = None,
     flexible_overrides: Optional[dict[str, bool]] = None,
     max_taxi_budget_krw: Optional[int] = None,
 ) -> dict[str, Any]:
-    """[F4/확장 3] 사용자 중요도(1~5점)와 What-If 조건(출발지, 고정/유연, 택시 예산 상한)을 반영해 Plan A/B를 도출합니다."""
-    sid, resolved_events, resolved_origin, _origin_confirmed = _resolve_events_and_origin(
-        events=events,
-        default_origin=default_origin,
-        session_id=session_id,
-    )
-    normalized_scores: dict[str, int] = {}
-    for k, v in importance_scores.items():
-        if v is None or v == "":
-            continue
-        normalized_scores[k] = max(1, min(5, int(round(float(v)))))
+    """[F4/확장 3] 중요도(1~5점)와 What-If 조건(출발지, 고정/유연, 택시 예산 상한)을 반영해 Plan A/B를 도출합니다.
 
-    result = optimize_schedule(
-        session_id=sid,
-        events=resolved_events,
-        importance_scores=normalized_scores,
-        default_origin=resolved_origin,
-        flexible_overrides=flexible_overrides,
-        max_taxi_budget_krw=max_taxi_budget_krw,
-    )
-    upsert_session(session_id=sid, optimization_result=result)
-    return {
-        "session_id": result.session_id,
-        "is_tie": result.is_tie,
-        "comparison_summary": result.comparison_summary,
-        "plan_a": _compact_plan_option(result.plan_a),
-        "plan_b": _compact_plan_option(result.plan_b) if result.plan_b is not None else None,
-        "markdown_summary": result.markdown_summary,
-    }
+    events 내부에 importance_score가 이미 있거나 기본 점수를 쓸 경우 importance_scores는 생략할 수 있으며, 키로 event_id 또는 일정명(title) 모두 허용합니다.
+    """
+    try:
+        sid, resolved_events, resolved_origin, _origin_confirmed = _resolve_events_and_origin(
+            events=events,
+            default_origin=default_origin,
+            session_id=session_id,
+        )
+        normalized_scores = _build_importance_scores(importance_scores, resolved_events)
+        normalized_flex = _build_flexible_overrides(flexible_overrides, resolved_events)
+
+        result = optimize_schedule(
+            session_id=sid,
+            events=resolved_events,
+            importance_scores=normalized_scores,
+            default_origin=resolved_origin,
+            flexible_overrides=normalized_flex,
+            max_taxi_budget_krw=max_taxi_budget_krw,
+        )
+        upsert_session(session_id=sid, optimization_result=result)
+        return {
+            "session_id": result.session_id,
+            "is_tie": result.is_tie,
+            "comparison_summary": result.comparison_summary,
+            "plan_a": _compact_plan_option(result.plan_a),
+            "plan_b": _compact_plan_option(result.plan_b) if result.plan_b is not None else None,
+            "markdown_summary": result.markdown_summary,
+        }
+    except (ValidationError, ValueError) as exc:
+        return _tool_error_payload("optimize_schedule_plan", exc)
 
 
 # =============================================================================
-# Tool 4: [F5] 확정 일정 표준 .ics + 구글 캘린더 링크 (+ 기본 1-Shot D-Day 브리핑 통합)
+# Tool 4: [F5] 확정 일정 표준 .ics + 구글 캘린더 링크 (응답 잘림 방지 경량화)
 # =============================================================================
 @mcp.tool()
 def generate_ics_output(
     plan_choice: Literal["Plan A", "Plan B"] = "Plan A",
     session_id: Optional[str] = None,
-    events: Optional[list[dict[str, Any]]] = None,
-    include_briefing: bool = True,
+    events: Optional[list[EventInput]] = None,
+    default_origin: Optional[str] = None,
+    include_briefing: bool = False,
     include_raw_ics: bool = False,
 ) -> dict[str, Any]:
-    """[F5] 확정된 Plan으로 표준 .ics(다운로드 링크 포함), 구글 캘린더 원클릭 링크, D-Day 브리핑을 한 번에 생성합니다.
+    """[F5] 확정된 Plan으로 표준 .ics와 구글 캘린더 원클릭 등록 링크를 생성합니다.
 
-    기본 `include_raw_ics=False`는 대용량 .ics 원문을 LLM 컨텍스트에 중복 덤프하지 않고
-    다운로드 링크와 구글 캘린더 링크를 반환해 응답 속도를 크게 높입니다. 원문 코드가 필요하면 `include_raw_ics=True`를 전달하세요.
+    응답 길이 잘림을 방지하기 위해 기본값은 `include_briefing=False`, `include_raw_ics=False`입니다.
+    D-Day 타임라인·비용·환불·카톡 요약이 필요하면 `generate_dday_briefing`을 호출하고,
+    `.ics` 원문 코드가 필요하면 `include_raw_ics=True`를 전달하세요.
     """
-    slug = _plan_slug(plan_choice)
+    try:
+        slug = _plan_slug(plan_choice)
+        state = get_session(session_id) if session_id else None
 
-    if session_id:
-        state = get_session(session_id)
-        if state is None:
-            raise ValueError(f"session_id='{session_id}' 세션을 찾을 수 없습니다.")
+        if state is not None:
+            dropped: list[Event] = []
+            levers = []
+            origin = (default_origin or "").strip() or state.default_origin
+            if events is not None:
+                target_events = _parse_event_inputs(events) or []
+                updated_legs = evaluate_travel_legs(target_events, default_origin=origin)
+            elif state.optimization_result is not None:
+                plan = (
+                    state.optimization_result.plan_b
+                    if plan_choice == "Plan B" and state.optimization_result.plan_b is not None
+                    else state.optimization_result.plan_a
+                )
+                target_events = plan.scheduled_events
+                dropped_ids = set(plan.dropped_event_ids)
+                dropped = [e for e in state.events if e.event_id in dropped_ids]
+                levers = plan.applied_levers
+                updated_legs = evaluate_travel_legs(target_events, default_origin=origin)
+            else:
+                target_events = state.events
+                updated_legs = state.travel_legs
 
-        dropped: list[Event] = []
-        levers = []
-        if events is not None:
-            target_events = [Event.model_validate(item) for item in events]
-            updated_legs = evaluate_travel_legs(target_events, default_origin=state.default_origin)
-        elif state.optimization_result is not None:
-            plan = (
-                state.optimization_result.plan_b
-                if plan_choice == "Plan B" and state.optimization_result.plan_b is not None
-                else state.optimization_result.plan_a
+            sid = state.session_id
+            download_path, download_url = _build_download_urls(sid, slug)
+            output = build_ics_output(
+                session_id=sid,
+                plan_label=plan_choice,
+                events=target_events,
+                travel_legs=updated_legs,
+                embed_ics_in_markdown=False,
+                download_url=download_url,
             )
-            target_events = plan.scheduled_events
-            dropped_ids = set(plan.dropped_event_ids)
-            dropped = [e for e in state.events if e.event_id in dropped_ids]
-            levers = plan.applied_levers
-            updated_legs = evaluate_travel_legs(target_events, default_origin=state.default_origin)
-        else:
-            target_events = state.events
-            updated_legs = state.travel_legs
+            upsert_session(session_id=sid, generated_ics=(slug, output.ics_content))
 
-        download_path, download_url = _build_download_urls(session_id, slug)
-        output = build_ics_output(
-            session_id=session_id,
-            plan_label=plan_choice,
-            events=target_events,
-            travel_legs=updated_legs,
-            embed_ics_in_markdown=False,
-            download_url=download_url,
+            response: dict[str, Any] = {
+                "session_id": sid,
+                "plan_label": plan_choice,
+                "filename": output.filename,
+                "download_path": download_path,
+                "download_url": download_url,
+                "event_count": output.event_count,
+                "checkpoint_count": output.checkpoint_count,
+                "ics_line_count": len(output.ics_content.splitlines()),
+                "google_calendar_link_count": len(output.google_calendar_links),
+                "markdown_summary": output.markdown_summary,
+            }
+            if include_raw_ics:
+                response["ics_content"] = output.ics_content
+
+            if include_briefing:
+                brief = build_dday_briefing(
+                    session_id=sid,
+                    plan_label=plan_choice,
+                    scheduled_events=target_events,
+                    dropped_events=dropped,
+                    travel_legs=updated_legs,
+                    applied_levers=levers,
+                )
+                response["cost_summary"] = brief.cost_summary.model_dump(mode="json")
+                response["kakaotalk_share_text"] = brief.kakaotalk_share_text
+                response["dday_briefing_markdown"] = brief.markdown_summary
+
+            return response
+
+        parsed_events = _parse_event_inputs(events)
+        if not parsed_events:
+            if session_id:
+                raise ValueError(f"session_id='{session_id}' 세션을 찾을 수 없습니다.")
+            raise ValueError("session_id 또는 확정 events 목록 중 하나를 반드시 전달해야 합니다.")
+
+        travel_legs = (
+            evaluate_travel_legs(parsed_events, default_origin=default_origin.strip())
+            if default_origin and default_origin.strip()
+            else None
         )
-        upsert_session(session_id=session_id, generated_ics=(slug, output.ics_content))
-
-        response: dict[str, Any] = {
-            "session_id": session_id,
+        output = build_ics_output(
+            session_id="stateless",
+            plan_label=plan_choice,
+            events=parsed_events,
+            travel_legs=travel_legs,
+            embed_ics_in_markdown=False,
+        )
+        stateless_resp: dict[str, Any] = {
+            "session_id": "stateless",
             "plan_label": plan_choice,
             "filename": output.filename,
-            "download_path": download_path,
-            "download_url": download_url,
             "event_count": output.event_count,
             "checkpoint_count": output.checkpoint_count,
-            "ics_line_count": len(output.ics_content.splitlines()),
             "google_calendar_link_count": len(output.google_calendar_links),
             "markdown_summary": output.markdown_summary,
         }
-        if include_raw_ics:
-            response["ics_content"] = output.ics_content
-
-        if include_briefing:
-            brief = build_dday_briefing(
-                session_id=session_id,
-                plan_label=plan_choice,
-                scheduled_events=target_events,
-                dropped_events=dropped,
-                travel_legs=updated_legs,
-                applied_levers=levers,
-            )
-            response["cost_summary"] = brief.cost_summary.model_dump(mode="json")
-            # dday_briefing_markdown 안에 kakaotalk_share_text가 이미 포함되므로 중복 키 제거
-            response["dday_briefing_markdown"] = brief.markdown_summary
-
-        return response
-
-    if not events:
-        raise ValueError("session_id 또는 확정 events 목록 중 하나를 반드시 전달해야 합니다.")
-
-    # Stateless 호출은 다운로드 세션이 없으므로 ics_content를 기본 포함
-    parsed_events = [Event.model_validate(item) for item in events]
-    output = build_ics_output(
-        session_id="stateless",
-        plan_label=plan_choice,
-        events=parsed_events,
-        travel_legs=None,
-        embed_ics_in_markdown=False,
-    )
-    return {
-        "session_id": "stateless",
-        "plan_label": plan_choice,
-        "filename": output.filename,
-        "event_count": output.event_count,
-        "checkpoint_count": output.checkpoint_count,
-        "google_calendar_link_count": len(output.google_calendar_links),
-        "ics_content": output.ics_content,
-        "markdown_summary": output.markdown_summary,
-    }
+        if include_raw_ics or len(parsed_events) <= 3:
+            stateless_resp["ics_content"] = output.ics_content
+        return stateless_resp
+    except (ValidationError, ValueError) as exc:
+        return _tool_error_payload("generate_ics_output", exc)
 
 
 # =============================================================================
@@ -407,116 +520,126 @@ def simulate_tbd_impact(
     assumed_location: Optional[str] = None,
     assumed_duration_minutes: Optional[int] = None,
     max_taxi_budget_krw: Optional[int] = None,
-    events: Optional[list[dict[str, Any]]] = None,
+    events: Optional[list[EventInput]] = None,
     default_origin: Optional[str] = None,
 ) -> dict[str, Any]:
     """[확장 1] 미확정(TBD) 일정이 추정 기간의 각 날짜·오전/오후에 배정될 때의 충돌·손실·안전 시간대를 시뮬레이션합니다."""
-    sid, resolved_events, resolved_origin, _origin_confirmed = _resolve_events_and_origin(
-        events=events,
-        default_origin=default_origin,
-        session_id=session_id,
-    )
-    normalized_scores: dict[str, int] = {}
-    for k, v in (importance_scores or {}).items():
-        if v is None or v == "":
-            continue
-        normalized_scores[k] = max(1, min(5, int(round(float(v)))))
+    try:
+        sid, resolved_events, resolved_origin, _origin_confirmed = _resolve_events_and_origin(
+            events=events,
+            default_origin=default_origin,
+            session_id=session_id,
+        )
+        normalized_scores = _build_importance_scores(importance_scores, resolved_events)
 
-    report = simulate_tbd_event_impact(
-        session_id=sid,
-        events=resolved_events,
-        tbd_event_id=tbd_event_id,
-        importance_scores=normalized_scores,
-        default_origin=resolved_origin,
-        assumed_location=assumed_location,
-        assumed_duration_minutes=assumed_duration_minutes,
-        max_taxi_budget_krw=max_taxi_budget_krw,
-    )
-    return {
-        "session_id": report.session_id,
-        "tbd_event_id": report.tbd_event_id,
-        "tbd_title": report.tbd_title,
-        "safe_slots": report.safe_slots,
-        "adjustment_slots": report.adjustment_slots,
-        "conflict_drop_slots": report.conflict_drop_slots,
-        "recommendation": report.recommendation,
-        "markdown_summary": report.markdown_summary,
-    }
+        report = simulate_tbd_event_impact(
+            session_id=sid,
+            events=resolved_events,
+            tbd_event_id=tbd_event_id,
+            importance_scores=normalized_scores,
+            default_origin=resolved_origin,
+            assumed_location=assumed_location,
+            assumed_duration_minutes=assumed_duration_minutes,
+            max_taxi_budget_krw=max_taxi_budget_krw,
+        )
+        return {
+            "session_id": report.session_id,
+            "tbd_event_id": report.tbd_event_id,
+            "tbd_title": report.tbd_title,
+            "safe_slots": report.safe_slots,
+            "adjustment_slots": report.adjustment_slots,
+            "conflict_drop_slots": report.conflict_drop_slots,
+            "recommendation": report.recommendation,
+            "markdown_summary": report.markdown_summary,
+        }
+    except (ValidationError, ValueError) as exc:
+        return _tool_error_payload("simulate_tbd_impact", exc)
 
 
 # =============================================================================
-# Tool 6: [확장 2] D-Day 실행 타임라인 브리핑 + 비용·환불·준비물 감사 (단독 호출용)
+# Tool 6: [확장 2] D-Day 실행 타임라인 브리핑 + 비용·환불·준비물 감사 (경량화)
 # =============================================================================
 @mcp.tool()
 def generate_dday_briefing(
     plan_choice: Literal["Plan A", "Plan B"] = "Plan A",
     session_id: Optional[str] = None,
-    events: Optional[list[dict[str, Any]]] = None,
+    events: Optional[list[EventInput]] = None,
     default_origin: Optional[str] = None,
 ) -> dict[str, Any]:
     """[확장 2] 확정 Plan의 날짜별 D-Day 타임라인, 총 비용·환불 마감·준비물 감사, 카카오톡 공유 요약을 생성합니다."""
-    if session_id:
-        state = get_session(session_id)
-        if state is None:
-            raise ValueError(f"session_id='{session_id}' 세션을 찾을 수 없습니다.")
-        origin = default_origin or state.default_origin
-        if events is not None:
-            scheduled = [Event.model_validate(item) for item in events]
-            dropped: list[Event] = []
-            levers = []
-        elif state.optimization_result is not None:
-            plan = (
-                state.optimization_result.plan_b
-                if plan_choice == "Plan B" and state.optimization_result.plan_b is not None
-                else state.optimization_result.plan_a
+    try:
+        state = get_session(session_id) if session_id else None
+        if state is not None:
+            origin = (default_origin or "").strip() or state.default_origin
+            if events is not None:
+                scheduled = _parse_event_inputs(events) or []
+                dropped: list[Event] = []
+                levers = []
+            elif state.optimization_result is not None:
+                plan = (
+                    state.optimization_result.plan_b
+                    if plan_choice == "Plan B" and state.optimization_result.plan_b is not None
+                    else state.optimization_result.plan_a
+                )
+                scheduled = plan.scheduled_events
+                dropped_ids = set(plan.dropped_event_ids)
+                dropped = [e for e in state.events if e.event_id in dropped_ids]
+                levers = plan.applied_levers
+            else:
+                scheduled = state.events
+                dropped = []
+                levers = []
+
+            legs = evaluate_travel_legs(scheduled, default_origin=origin)
+            report = build_dday_briefing(
+                session_id=state.session_id,
+                plan_label=plan_choice,
+                scheduled_events=scheduled,
+                dropped_events=dropped,
+                travel_legs=legs,
+                applied_levers=levers,
             )
-            scheduled = plan.scheduled_events
-            dropped_ids = set(plan.dropped_event_ids)
-            dropped = [e for e in state.events if e.event_id in dropped_ids]
-            levers = plan.applied_levers
         else:
-            scheduled = state.events
-            dropped = []
-            levers = []
+            parsed_events = _parse_event_inputs(events)
+            if not parsed_events:
+                if session_id:
+                    raise ValueError(f"session_id='{session_id}' 세션을 찾을 수 없습니다.")
+                raise ValueError("session_id 또는 확정 events 목록 중 하나를 반드시 전달해야 합니다.")
+            legs = evaluate_travel_legs(parsed_events, default_origin=default_origin or "강남역")
+            report = build_dday_briefing(
+                session_id="stateless",
+                plan_label=plan_choice,
+                scheduled_events=parsed_events,
+                travel_legs=legs,
+            )
 
-        legs = evaluate_travel_legs(scheduled, default_origin=origin)
-        report = build_dday_briefing(
-            session_id=session_id,
-            plan_label=plan_choice,
-            scheduled_events=scheduled,
-            dropped_events=dropped,
-            travel_legs=legs,
-            applied_levers=levers,
-        )
-    else:
-        if not events:
-            raise ValueError("session_id 또는 확정 events 목록 중 하나를 반드시 전달해야 합니다.")
-        parsed_events = [Event.model_validate(item) for item in events]
-        legs = evaluate_travel_legs(parsed_events, default_origin=default_origin or "강남역")
-        report = build_dday_briefing(
-            session_id="stateless",
-            plan_label=plan_choice,
-            scheduled_events=parsed_events,
-            travel_legs=legs,
-        )
-
-    return {
-        "session_id": report.session_id,
-        "plan_label": report.plan_label,
-        "day_count": len(report.day_timelines),
-        "first_departure_origin": (
-            report.day_timelines[0].steps[0].location
-            if report.day_timelines and report.day_timelines[0].steps
-            else None
-        ),
-        "checklist_by_date": {
-            d.date_str: d.checklist_items for d in report.day_timelines if d.checklist_items
-        },
-        "cost_summary": report.cost_summary.model_dump(mode="json"),
-        "alerts": [a.model_dump(mode="json") for a in report.alerts],
-        "kakaotalk_share_text": report.kakaotalk_share_text,
-        "markdown_summary": report.markdown_summary,
-    }
+        return {
+            "session_id": report.session_id,
+            "plan_label": report.plan_label,
+            "day_count": len(report.day_timelines),
+            "first_departure_origin": (
+                report.day_timelines[0].steps[0].location
+                if report.day_timelines and report.day_timelines[0].steps
+                else None
+            ),
+            "checklist_by_date": {
+                d.date_str: d.checklist_items for d in report.day_timelines if d.checklist_items
+            },
+            "cost_summary": report.cost_summary.model_dump(mode="json"),
+            "alerts": [
+                {
+                    "event_id": a.event_id,
+                    "alert_type": a.alert_type,
+                    "deadline_date": a.deadline_date,
+                    "amount_krw": a.amount_krw,
+                }
+                for a in report.alerts
+            ],
+            "kakaotalk_share_text": report.kakaotalk_share_text,
+            "markdown_summary": report.markdown_summary,
+        }
+    except (ValidationError, ValueError) as exc:
+        return _tool_error_payload("generate_dday_briefing", exc)
 
 
 # =============================================================================
