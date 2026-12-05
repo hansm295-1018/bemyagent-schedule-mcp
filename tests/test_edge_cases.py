@@ -154,7 +154,7 @@ def test_missing_end_time_on_fixed_event_applies_default_duration(
 
 def test_change_round_description_has_no_duplicate_time_parentheses() -> None:
     """slot.label에 이미 시간 범위가 있으면 회차 변경 설명에 괄호가 중복 출력되지 않아야 한다."""
-    preset_path = Path(__file__).resolve().parent.parent / "presets" / "december_hell.json"
+    preset_path = Path(__file__).resolve().parent.parent / "presets" / "jobseeker_hell.json"
     scenario = PresetScenario.model_validate(json.loads(preset_path.read_text(encoding="utf-8")))
     svc = MapService(api_key="", odsay_api_key="", cache=TravelCache(":memory:"))
 
@@ -170,3 +170,37 @@ def test_change_round_description_has_no_duplicate_time_parentheses() -> None:
     assert len(round_levers) == 1
     assert "(15:30~16:45) (15:30~16:45)" not in round_levers[0].description
     assert "2회차 오후반 (15:30~16:45)" in round_levers[0].description
+
+
+def test_missing_default_origin_sets_origin_confirmed_false_and_notice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """일반 일정 입력 시 출발지 미지정이면 origin_confirmed=False와 확인 배너가 표시되어야 한다."""
+    clear_all_sessions()
+    isolated_map = MapService(api_key="", odsay_api_key="", cache=TravelCache(":memory:"))
+    monkeypatch.setattr(map_api_module, "_DEFAULT_SERVICE", isolated_map)
+
+    events = [
+        {
+            "event_id": "CUSTOM_01",
+            "title": "단독 오프라인 면접",
+            "category": "FIXED_EVENT",
+            "event_subtype": "interview",
+            "start_time": "2026-12-17T10:00:00",
+            "end_time": "2026-12-17T11:00:00",
+            "location": "서울특별시 서대문구 연세로 50",
+        }
+    ]
+
+    rep_missing = evaluate_conflicts(events=events)
+    assert rep_missing["origin_confirmed"] is False
+    assert "[출발지 확인 필요]" in rep_missing["markdown_summary"]
+
+    # 사용자가 출발지를 알려주면 즉시 origin_confirmed=True로 전환
+    rep_confirmed = evaluate_conflicts(
+        session_id=rep_missing["session_id"],
+        default_origin="신촌역",
+    )
+    assert rep_confirmed["origin_confirmed"] is True
+    assert rep_confirmed["default_origin"] == "신촌역"
+    assert "[출발지 확인 필요]" not in rep_confirmed["markdown_summary"]

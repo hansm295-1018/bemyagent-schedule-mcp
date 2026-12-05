@@ -10,24 +10,30 @@
 
 ```text
 bemyagent-schedule-mcp/
-├── main.py                     # [파트 A] FastMCP(Streamable HTTP) 진입점 & 5개 MCP Tool 등록
+├── main.py                     # [파트 A] MCPServer(Streamable HTTP) 진입점 & 7개 MCP Tool 등록
 ├── config.py                   # [공통] 환경변수(.env) 및 결정론적 버퍼·충돌 상수
 ├── models/
 │   └── schemas.py              # [공통 계약] 파트 A↔B 합의 Pydantic 입출력 스키마
 ├── services/
 │   ├── session_store.py        # [공통] Turn 1 ↔ Turn 2 세션 저장소 (+ stateless 지원)
-│   ├── map_api.py              # [파트 B - F2] 카카오 로컬/모빌리티 API + 캐싱 + 거리 Fallback
+│   ├── map_api.py              # [파트 B - F2] 카카오 로컬/모빌리티 + ODsay 대중교통 + 캐싱/Fallback
 │   ├── buffer_calc.py          # [파트 B - F2] 이탈/입실 버퍼, 권장 출발시각, Slack, 택시 대안
 │   ├── conflict_engine.py      # [파트 B - F3] 3단계 충돌(불가/위험/가능), 주간 과밀, TBD 중첩
-│   ├── planner_engine.py       # [파트 B - F4] 중요도(1~5점) 최대화 Plan A/B, 4대 해결 레버
+│   ├── planner_engine.py       # [파트 B - F4] 중요도(1~5점) 최대화 Plan A/B, 4대 레버, What-If 제약
+│   ├── tbd_simulator.py        # [파트 B - 확장1] 미확정(TBD) 날짜·오전/오후 스트레스 시뮬레이션
+│   ├── dday_briefing.py        # [파트 B - 확장2] D-Day 타임라인·비용/환불/준비물 감사·카톡 요약
+│   ├── url_fetcher.py          # [파트 B - 확장3] SSRF 방어 기반 공개 공고 URL 본문·표 추출
 │   └── ics_builder.py          # [파트 B - F5] 표준 .ics(KST/VALARM) & 구글 캘린더 링크 생성
 ├── presets/
-│   └── december_hell.json      # [파트 A - F6] 심사위원 원클릭 시연용 '지옥의 12월 종합 1세트'
+│   ├── jobseeker_hell.json     # [파트 A/B - F6] 취준생·대학생 편 원클릭 시연 데이터
+│   └── exam_hell.json          # [파트 A/B - F6] 수험생·입시 편 원클릭 시연 데이터
 ├── prompts/
-│   └── system_prompt.md        # [파트 A] 카카오 빌더 에이전트 카드용 시스템 프롬프트
+│   └── system_prompt.md        # [파트 A] 카카오 빌더 에이전트 카드용 시스템 프롬프트 (7개 툴)
+├── docs/
+│   └── external_resources_evidence.md # [제출용] 외부 API·데이터·오픈소스 권리/이용조건 증빙 초안
 └── tests/
-    ├── test_schemas.py         # [공통] 표준 JSON 규격 검증 테스트
-    └── test_reproducibility.py # [파트 B/공통] 동일 시나리오 10회 반복 100% 일치 검증
+    ├── test_schemas.py         # [공통] 표준 JSON 규격 및 7개 MCP 툴 등록 검증
+    └── test_reproducibility.py # [파트 B/공통] 6단계 전체 파이프라인 10회 반복 100% 일치 검증
 ```
 
 | 파트 | 담당 영역 | 주요 작업 파일 |

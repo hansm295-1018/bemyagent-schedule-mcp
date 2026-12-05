@@ -47,6 +47,7 @@ def upsert_session(
     *,
     session_id: Optional[str] = None,
     default_origin: Optional[str] = None,
+    origin_confirmed: Optional[bool] = None,
     events: Optional[list[Event]] = None,
     travel_legs: Optional[list[TravelLegEvaluation]] = None,
     conflict_report: Optional[ConflictReport] = None,
@@ -57,9 +58,15 @@ def upsert_session(
     with _LOCK:
         existing = _STORE.get(sid)
         if existing is None:
+            resolved_confirmed = (
+                origin_confirmed
+                if origin_confirmed is not None
+                else bool(default_origin and default_origin.strip())
+            )
             state = SessionState(
                 session_id=sid,
-                default_origin=default_origin or "강남역",
+                default_origin=(default_origin.strip() if default_origin and default_origin.strip() else "강남역"),
+                origin_confirmed=resolved_confirmed,
                 events=[e.model_copy(deep=True) for e in (events or [])],
                 travel_legs=[t.model_copy(deep=True) for t in (travel_legs or [])],
                 conflict_report=conflict_report.model_copy(deep=True) if conflict_report else None,
@@ -69,8 +76,12 @@ def upsert_session(
             )
         else:
             state = existing.model_copy(deep=True)
-            if default_origin is not None:
-                state.default_origin = default_origin
+            if default_origin is not None and default_origin.strip():
+                state.default_origin = default_origin.strip()
+                if origin_confirmed is None:
+                    state.origin_confirmed = True
+            if origin_confirmed is not None:
+                state.origin_confirmed = origin_confirmed
             if events is not None:
                 state.events = [e.model_copy(deep=True) for e in events]
             if travel_legs is not None:

@@ -171,7 +171,7 @@ def test_parse_raw_ics_handles_utc_kst_floating_and_all_day() -> None:
 
 def test_build_ics_output_with_december_hell_preset_and_travel_leg() -> None:
     """F6 프리셋 + 이동 구간을 넣어 .ics·체크포인트·구글 링크·TBD 보류 안내·Tool 5 연동을 검증한다."""
-    preset_path = Path(__file__).resolve().parent.parent / "presets" / "december_hell.json"
+    preset_path = Path(__file__).resolve().parent.parent / "presets" / "jobseeker_hell.json"
     scenario = PresetScenario.model_validate(json.loads(preset_path.read_text(encoding="utf-8")))
 
     coord_origin = Coordinates(

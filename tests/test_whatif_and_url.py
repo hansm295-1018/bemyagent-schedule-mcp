@@ -31,7 +31,7 @@ from services.url_fetcher import (
 # =============================================================================
 def test_whatif_max_taxi_budget_zero_forces_transit_only_plan() -> None:
     """max_taxi_budget_krw=0 설정 시 택시 전환이 차단되고 대중교통 전용 최적안(32점)이 Plan A가 되어야 한다."""
-    preset_path = Path(__file__).resolve().parent.parent / "presets" / "december_hell.json"
+    preset_path = Path(__file__).resolve().parent.parent / "presets" / "jobseeker_hell.json"
     scenario = PresetScenario.model_validate(json.loads(preset_path.read_text(encoding="utf-8")))
     svc = MapService(api_key="", odsay_api_key="", cache=TravelCache(":memory:"))
 

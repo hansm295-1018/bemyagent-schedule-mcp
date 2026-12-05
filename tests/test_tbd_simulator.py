@@ -36,8 +36,8 @@ def test_enumerate_tbd_candidate_slots_and_max_days_cap() -> None:
 
 
 def test_december_hell_tbd_stress_simulation_identifies_safe_vs_fatal_slots() -> None:
-    """'지옥의 12월' G기업 임원면접(12/12~14 TBD)은 12/14 안전 vs 12/12~13 충돌을 구분해야 한다."""
-    preset_path = Path(__file__).resolve().parent.parent / "presets" / "december_hell.json"
+    """'지옥의 12월(취준생 편)' G기업 임원면접(12/12~14 TBD)은 12/14 안전 vs 12/12~13 충돌을 구분해야 한다."""
+    preset_path = Path(__file__).resolve().parent.parent / "presets" / "jobseeker_hell.json"
     scenario = PresetScenario.model_validate(json.loads(preset_path.read_text(encoding="utf-8")))
     svc = MapService(api_key="", odsay_api_key="", cache=TravelCache(":memory:"))
 

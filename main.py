@@ -31,6 +31,9 @@ from services.tbd_simulator import simulate_tbd_event_impact
 from services.url_fetcher import fetch_announcement_page
 
 PRESETS_DIR = Path(__file__).resolve().parent / "presets"
+PRESET_ALIASES: dict[str, str] = {
+    "december_hell": "jobseeker_hell",
+}
 
 mcp = MCPServer(
     name="bemyagent-schedule-mcp",
@@ -54,8 +57,8 @@ def _resolve_events_and_origin(
     default_origin: Optional[str],
     session_id: Optional[str],
     existing_ics_text: Optional[str] = None,
-) -> tuple[str, list[Event], str]:
-    """session_id, 직접 전달된 events, 기존 캘린더(.ics) 텍스트에서 표준 Event 목록과 출발지를 복원."""
+) -> tuple[str, list[Event], str, bool]:
+    """session_id, 직접 전달된 events, 기존 캘린더(.ics) 텍스트에서 Event 목록·출발지·확정여부를 복원."""
     parsed_events: Optional[list[Event]] = None
     if events is not None:
         parsed_events = [Event.model_validate(item) for item in events]
@@ -64,18 +67,22 @@ def _resolve_events_and_origin(
     if existing_ics_text and existing_ics_text.strip():
         ics_events = parse_ics_text(existing_ics_text)
 
+    explicit_origin = default_origin.strip() if (default_origin and default_origin.strip()) else None
+
     if session_id:
         existing = get_session(session_id)
         if existing is not None:
             base_events = parsed_events if parsed_events is not None else existing.events
             resolved_events = _merge_events_dedup(base_events, ics_events)
-            resolved_origin = default_origin or existing.default_origin
+            resolved_origin = explicit_origin or existing.default_origin
+            origin_confirmed = True if explicit_origin is not None else existing.origin_confirmed
             state = upsert_session(
                 session_id=session_id,
                 default_origin=resolved_origin,
+                origin_confirmed=origin_confirmed,
                 events=resolved_events,
             )
-            return state.session_id, state.events, state.default_origin
+            return state.session_id, state.events, state.default_origin, state.origin_confirmed
 
     combined = _merge_events_dedup(parsed_events or [], ics_events)
     if not combined:
@@ -84,26 +91,29 @@ def _resolve_events_and_origin(
             "데모 실행은 load_preset_scenario를 먼저 호출하세요."
         )
 
+    origin_confirmed = explicit_origin is not None
     state = upsert_session(
         session_id=session_id,
-        default_origin=default_origin or "강남역",
+        default_origin=explicit_origin or "강남역",
+        origin_confirmed=origin_confirmed,
         events=combined,
     )
-    return state.session_id, state.events, state.default_origin
+    return state.session_id, state.events, state.default_origin, state.origin_confirmed
 
 
 # =============================================================================
-# Tool 1: [F6] 원클릭 데모 프리셋 로드
+# Tool 1: [F6] 원클릭 데모 프리셋 로드 (취준생 / 수험생 2종 + december_hell 별칭)
 # =============================================================================
 @mcp.tool()
 def load_preset_scenario(
-    preset_id: str = "december_hell",
+    preset_id: str = "jobseeker_hell",
     session_id: Optional[str] = None,
 ) -> dict[str, Any]:
-    """[F6] 심사위원 원클릭 시연용 내장 데이터셋('지옥의 12월 종합 1세트')을 로드하고 세션을 생성합니다."""
-    preset_path = PRESETS_DIR / f"{preset_id}.json"
+    """[F6] 심사위원 원클릭 시연용 내장 데이터셋('jobseeker_hell' 취준생 편 / 'exam_hell' 수험생 편)을 로드합니다."""
+    canonical_id = PRESET_ALIASES.get(preset_id.strip(), preset_id.strip())
+    preset_path = PRESETS_DIR / f"{canonical_id}.json"
+    available = sorted(p.stem for p in PRESETS_DIR.glob("*.json"))
     if not preset_path.is_file():
-        available = sorted(p.stem for p in PRESETS_DIR.glob("*.json"))
         raise ValueError(f"알 수 없는 preset_id='{preset_id}'. 사용 가능: {available}")
 
     raw_data = json.loads(preset_path.read_text(encoding="utf-8"))
@@ -112,42 +122,18 @@ def load_preset_scenario(
     state = upsert_session(
         session_id=session_id,
         default_origin=scenario.default_origin,
+        origin_confirmed=True,
         events=scenario.events,
     )
     return {
         "session_id": state.session_id,
+        "available_presets": available,
         "preset": scenario.model_dump(mode="json"),
     }
 
 
 # =============================================================================
-# Tool 2: [F2] 장소 좌표 변환 + 이동시간 및 이탈·입실 버퍼(Slack) 계산
-# =============================================================================
-@mcp.tool()
-def calc_travel_and_buffer(
-    events: Optional[list[dict[str, Any]]] = None,
-    default_origin: Optional[str] = None,
-    session_id: Optional[str] = None,
-    existing_ics_text: Optional[str] = None,
-) -> dict[str, Any]:
-    """[F2] 오프라인 일정들(및 선택적 기존 .ics 캘린더)의 좌표·이동시간·버퍼·권장 출발시각·여유시간(Slack)을 계산합니다."""
-    sid, resolved_events, resolved_origin = _resolve_events_and_origin(
-        events=events,
-        default_origin=default_origin,
-        session_id=session_id,
-        existing_ics_text=existing_ics_text,
-    )
-    legs = evaluate_travel_legs(resolved_events, default_origin=resolved_origin)
-    upsert_session(session_id=sid, travel_legs=legs)
-    return {
-        "session_id": sid,
-        "default_origin": resolved_origin,
-        "travel_legs": [leg.model_dump(mode="json") for leg in legs],
-    }
-
-
-# =============================================================================
-# Tool 3: [F3] 3단계 충돌(불가/위험/가능), 주간 과밀, TBD 잠재 중첩 진단
+# Tool 2: [F2+F3 통합] 이동시간·버퍼 계산 + 3단계 충돌·과밀·TBD 진단
 # =============================================================================
 @mcp.tool()
 def evaluate_conflicts(
@@ -156,8 +142,8 @@ def evaluate_conflicts(
     session_id: Optional[str] = None,
     existing_ics_text: Optional[str] = None,
 ) -> dict[str, Any]:
-    """[F3] 공고문 일정과 선택적 기존 .ics 캘린더를 합쳐 이동·버퍼·3단계 충돌 및 과밀·TBD 진단 리포트를 생성합니다."""
-    sid, resolved_events, resolved_origin = _resolve_events_and_origin(
+    """[F2+F3 통합] 공고문 일정과 선택적 기존 .ics 캘린더를 합쳐 이동시간·버퍼(Slack)·3단계 충돌·과밀·TBD 진단을 한 번에 수행합니다."""
+    sid, resolved_events, resolved_origin, origin_confirmed = _resolve_events_and_origin(
         events=events,
         default_origin=default_origin,
         session_id=session_id,
@@ -169,13 +155,14 @@ def evaluate_conflicts(
         events=resolved_events,
         travel_legs=legs,
         default_origin=resolved_origin,
+        origin_confirmed=origin_confirmed,
     )
     upsert_session(session_id=sid, travel_legs=legs, conflict_report=report)
     return report.model_dump(mode="json")
 
 
 # =============================================================================
-# Tool 4: [F4] 사용자 중요도(1~5점) 기반 Plan A/B 조합 최적화 및 4대 해결 레버
+# Tool 3: [F4] 사용자 중요도(1~5점) 기반 Plan A/B 조합 최적화 및 4대 해결 레버
 # =============================================================================
 @mcp.tool()
 def optimize_schedule_plan(
@@ -187,7 +174,7 @@ def optimize_schedule_plan(
     max_taxi_budget_krw: Optional[int] = None,
 ) -> dict[str, Any]:
     """[F4/확장 3] 사용자 중요도(1~5점)와 What-If 조건(출발지, 고정/유연, 택시 예산 상한)을 반영해 Plan A/B를 도출합니다."""
-    sid, resolved_events, resolved_origin = _resolve_events_and_origin(
+    sid, resolved_events, resolved_origin, _origin_confirmed = _resolve_events_and_origin(
         events=events,
         default_origin=default_origin,
         session_id=session_id,
@@ -274,7 +261,7 @@ def simulate_tbd_impact(
     default_origin: Optional[str] = None,
 ) -> dict[str, Any]:
     """[확장 1] 미확정(TBD) 일정이 추정 기간의 각 날짜·오전/오후에 배정될 때의 충돌·손실·안전 시간대를 시뮬레이션합니다."""
-    sid, resolved_events, resolved_origin = _resolve_events_and_origin(
+    sid, resolved_events, resolved_origin, _origin_confirmed = _resolve_events_and_origin(
         events=events,
         default_origin=default_origin,
         session_id=session_id,
