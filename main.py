@@ -1,14 +1,18 @@
-"""[Part A] FastMCP(Streamable HTTP) 서버 진입점 및 5개 MCP Tool 등록.
+"""[Part A/공통] MCPServer(Streamable HTTP) 진입점, 7개 MCP Tool 및 .ics 다운로드 엔드포인트.
 
-카카오 빌더(`builder.be-myagent.ai`) 외부 MCP 연결 규격 준수:
+카카오 빌더(`builder.be-myagent.ai`) 연동 및 고속 응답 최적화 규격:
 - 전송 프로토콜: Streamable HTTP (`/mcp`)
 - 헬스체크: `GET /health`
-- 인증 방식: 환경변수 `MCP_API_KEY` 설정 시 `x-api-key` 헤더 검증 (미설정 시 인증 없음)
+- 표준 .ics 직접 다운로드: `GET /downloads/{session_id}/{plan_slug}.ics`
+- 인증 방식: 환경변수 `MCP_API_KEY` 설정 시 `/mcp` 요청의 `x-api-key` 또는 `Bearer` 헤더 검증
+- 토큰 최적화: `session_store`에 전체 구조화 데이터를 보관하고, LLM에 반환하는 MCP JSON에서는
+  `markdown_summary`와 중복되는 대용량 raw 배열을 생략해 응답 속도를 대폭 단축합니다.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any, Literal, Optional
 
@@ -16,11 +20,11 @@ import uvicorn
 from mcp.server.mcpserver import MCPServer
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from config import get_settings
-from models.schemas import Event, PresetScenario
+from models.schemas import ConflictReport, Event, PlanOption, PresetScenario
 from services.buffer_calc import evaluate_travel_legs
 from services.conflict_engine import diagnose_conflicts
 from services.dday_briefing import build_dday_briefing
@@ -40,6 +44,9 @@ mcp = MCPServer(
 )
 
 
+# =============================================================================
+# 내부 헬퍼 (경량 응답 직렬화 + 세션 복원)
+# =============================================================================
 def _merge_events_dedup(base: list[Event], extra: list[Event]) -> list[Event]:
     """기존 일정과 추가 파싱된 .ics 일정을 event_id 중복 없이 결정론적으로 병합."""
     merged = list(base)
@@ -101,15 +108,69 @@ def _resolve_events_and_origin(
     return state.session_id, state.events, state.default_origin, state.origin_confirmed
 
 
+def _compact_conflict_report(report: ConflictReport) -> dict[str, Any]:
+    """LLM 응답 토큰 절감을 위해 거대한 raw 좌표/구간 배열을 제외한 경량 충돌 리포트 직렬화."""
+    return {
+        "session_id": report.session_id,
+        "default_origin": report.default_origin,
+        "origin_confirmed": report.origin_confirmed,
+        "total_events": report.total_events,
+        "impossible_count": report.impossible_count,
+        "warning_count": report.warning_count,
+        "possible_count": report.possible_count,
+        "conflicts": [
+            {
+                "conflict_id": c.conflict_id,
+                "severity": c.severity,
+                "reason_code": c.reason_code,
+                "event_ids": c.event_ids,
+                "summary": c.summary,
+            }
+            for c in report.conflicts
+        ],
+        "needs_importance_scores_for": report.needs_importance_scores_for,
+        "markdown_summary": report.markdown_summary,
+    }
+
+
+def _compact_plan_option(plan: PlanOption) -> dict[str, Any]:
+    """scheduled_events 전체 중복 덤프를 생략한 경량 Plan 직렬화 (원본은 session_store 보관)."""
+    return {
+        "plan_label": plan.plan_label,
+        "selected_event_ids": plan.selected_event_ids,
+        "dropped_event_ids": plan.dropped_event_ids,
+        "total_importance_score": plan.total_importance_score,
+        "remaining_warning_count": plan.remaining_warning_count,
+        "total_slack_minutes": plan.total_slack_minutes,
+        "applied_levers": [lv.model_dump(mode="json") for lv in plan.applied_levers],
+        "rationale": plan.rationale,
+    }
+
+
+def _plan_slug(plan_label: str) -> str:
+    return re.sub(r"[^A-Za-z0-9]+", "_", plan_label).strip("_").lower() or "plan_a"
+
+
+def _build_download_urls(session_id: str, plan_slug: str) -> tuple[str, Optional[str]]:
+    download_path = f"/downloads/{session_id}/{plan_slug}.ics"
+    base = get_settings().public_base_url.strip().rstrip("/")
+    download_url = f"{base}{download_path}" if base else None
+    return download_path, download_url
+
+
 # =============================================================================
-# Tool 1: [F6] 원클릭 데모 프리셋 로드 (취준생 / 수험생 2종 + december_hell 별칭)
+# Tool 1: [F6] 원클릭 데모 프리셋 로드 (+ 기본 1-Shot 즉시 충돌 진단 포함)
 # =============================================================================
 @mcp.tool()
 def load_preset_scenario(
     preset_id: str = "jobseeker_hell",
     session_id: Optional[str] = None,
+    run_diagnosis: bool = True,
 ) -> dict[str, Any]:
-    """[F6] 심사위원 원클릭 시연용 내장 데이터셋('jobseeker_hell' 취준생 편 / 'exam_hell' 수험생 편)을 로드합니다."""
+    """[F6] 내장 시연 데이터셋('jobseeker_hell' 취준생 편 / 'exam_hell' 수험생 편)을 로드합니다.
+
+    기본값 `run_diagnosis=True`로 1번의 호출에서 프리셋 로드 + 이동시간·3단계 충돌 진단까지 한 번에 반환합니다.
+    """
     canonical_id = PRESET_ALIASES.get(preset_id.strip(), preset_id.strip())
     preset_path = PRESETS_DIR / f"{canonical_id}.json"
     available = sorted(p.stem for p in PRESETS_DIR.glob("*.json"))
@@ -125,11 +186,33 @@ def load_preset_scenario(
         origin_confirmed=True,
         events=scenario.events,
     )
-    return {
+
+    payload: dict[str, Any] = {
         "session_id": state.session_id,
         "available_presets": available,
-        "preset": scenario.model_dump(mode="json"),
+        "preset": {
+            "preset_id": scenario.preset_id,
+            "title": scenario.title,
+            "description": scenario.description,
+            "default_origin": scenario.default_origin,
+            "event_count": len(scenario.events),
+            "default_importance_scores": scenario.default_importance_scores,
+        },
     }
+
+    if run_diagnosis:
+        legs = evaluate_travel_legs(state.events, default_origin=state.default_origin)
+        report = diagnose_conflicts(
+            session_id=state.session_id,
+            events=state.events,
+            travel_legs=legs,
+            default_origin=state.default_origin,
+            origin_confirmed=True,
+        )
+        upsert_session(session_id=state.session_id, travel_legs=legs, conflict_report=report)
+        payload["diagnosis"] = _compact_conflict_report(report)
+
+    return payload
 
 
 # =============================================================================
@@ -158,11 +241,11 @@ def evaluate_conflicts(
         origin_confirmed=origin_confirmed,
     )
     upsert_session(session_id=sid, travel_legs=legs, conflict_report=report)
-    return report.model_dump(mode="json")
+    return _compact_conflict_report(report)
 
 
 # =============================================================================
-# Tool 3: [F4] 사용자 중요도(1~5점) 기반 Plan A/B 조합 최적화 및 4대 해결 레버
+# Tool 3: [F4/확장 3] 사용자 중요도(1~5점) 기반 Plan A/B 조합 최적화 및 What-If
 # =============================================================================
 @mcp.tool()
 def optimize_schedule_plan(
@@ -184,6 +267,7 @@ def optimize_schedule_plan(
         if v is None or v == "":
             continue
         normalized_scores[k] = max(1, min(5, int(round(float(v)))))
+
     result = optimize_schedule(
         session_id=sid,
         events=resolved_events,
@@ -193,23 +277,41 @@ def optimize_schedule_plan(
         max_taxi_budget_krw=max_taxi_budget_krw,
     )
     upsert_session(session_id=sid, optimization_result=result)
-    return result.model_dump(mode="json")
+    return {
+        "session_id": result.session_id,
+        "is_tie": result.is_tie,
+        "comparison_summary": result.comparison_summary,
+        "plan_a": _compact_plan_option(result.plan_a),
+        "plan_b": _compact_plan_option(result.plan_b) if result.plan_b is not None else None,
+        "markdown_summary": result.markdown_summary,
+    }
 
 
 # =============================================================================
-# Tool 5: [F5] 확정 일정 표준 .ics 및 구글 캘린더 원클릭 링크 생성
+# Tool 4: [F5] 확정 일정 표준 .ics + 구글 캘린더 링크 (+ 기본 1-Shot D-Day 브리핑 통합)
 # =============================================================================
 @mcp.tool()
 def generate_ics_output(
     plan_choice: Literal["Plan A", "Plan B"] = "Plan A",
     session_id: Optional[str] = None,
     events: Optional[list[dict[str, Any]]] = None,
+    include_briefing: bool = True,
+    include_raw_ics: bool = False,
 ) -> dict[str, Any]:
-    """[F5] 확정된 Plan(또는 이벤트 목록)으로 VALARM·체크포인트가 포함된 표준 .ics 및 구글 캘린더 링크를 생성합니다."""
+    """[F5] 확정된 Plan으로 표준 .ics(다운로드 링크 포함), 구글 캘린더 원클릭 링크, D-Day 브리핑을 한 번에 생성합니다.
+
+    기본 `include_raw_ics=False`는 대용량 .ics 원문을 LLM 컨텍스트에 중복 덤프하지 않고
+    다운로드 링크와 구글 캘린더 링크를 반환해 응답 속도를 크게 높입니다. 원문 코드가 필요하면 `include_raw_ics=True`를 전달하세요.
+    """
+    slug = _plan_slug(plan_choice)
+
     if session_id:
         state = get_session(session_id)
         if state is None:
             raise ValueError(f"session_id='{session_id}' 세션을 찾을 수 없습니다.")
+
+        dropped: list[Event] = []
+        levers = []
         if events is not None:
             target_events = [Event.model_validate(item) for item in events]
             updated_legs = evaluate_travel_legs(target_events, default_origin=state.default_origin)
@@ -220,34 +322,81 @@ def generate_ics_output(
                 else state.optimization_result.plan_a
             )
             target_events = plan.scheduled_events
-            # 확정된 Plan(회차 변경·유연 일정 이동 반영) 기준으로 이동 구간·권장 출발시각 재계산
+            dropped_ids = set(plan.dropped_event_ids)
+            dropped = [e for e in state.events if e.event_id in dropped_ids]
+            levers = plan.applied_levers
             updated_legs = evaluate_travel_legs(target_events, default_origin=state.default_origin)
         else:
             target_events = state.events
             updated_legs = state.travel_legs
+
+        download_path, download_url = _build_download_urls(session_id, slug)
         output = build_ics_output(
             session_id=session_id,
             plan_label=plan_choice,
             events=target_events,
             travel_legs=updated_legs,
+            embed_ics_in_markdown=False,
+            download_url=download_url or download_path,
         )
-        return output.model_dump(mode="json")
+        upsert_session(session_id=session_id, generated_ics=(slug, output.ics_content))
+
+        response: dict[str, Any] = {
+            "session_id": session_id,
+            "plan_label": plan_choice,
+            "filename": output.filename,
+            "download_path": download_path,
+            "download_url": download_url,
+            "event_count": output.event_count,
+            "checkpoint_count": output.checkpoint_count,
+            "ics_line_count": len(output.ics_content.splitlines()),
+            "google_calendar_link_count": len(output.google_calendar_links),
+            "markdown_summary": output.markdown_summary,
+        }
+        if include_raw_ics:
+            response["ics_content"] = output.ics_content
+
+        if include_briefing:
+            brief = build_dday_briefing(
+                session_id=session_id,
+                plan_label=plan_choice,
+                scheduled_events=target_events,
+                dropped_events=dropped,
+                travel_legs=updated_legs,
+                applied_levers=levers,
+            )
+            response["cost_summary"] = brief.cost_summary.model_dump(mode="json")
+            # dday_briefing_markdown 안에 kakaotalk_share_text가 이미 포함되므로 중복 키 제거
+            response["dday_briefing_markdown"] = brief.markdown_summary
+
+        return response
 
     if not events:
         raise ValueError("session_id 또는 확정 events 목록 중 하나를 반드시 전달해야 합니다.")
 
+    # Stateless 호출은 다운로드 세션이 없으므로 ics_content를 기본 포함
     parsed_events = [Event.model_validate(item) for item in events]
     output = build_ics_output(
         session_id="stateless",
         plan_label=plan_choice,
         events=parsed_events,
         travel_legs=None,
+        embed_ics_in_markdown=False,
     )
-    return output.model_dump(mode="json")
+    return {
+        "session_id": "stateless",
+        "plan_label": plan_choice,
+        "filename": output.filename,
+        "event_count": output.event_count,
+        "checkpoint_count": output.checkpoint_count,
+        "google_calendar_link_count": len(output.google_calendar_links),
+        "ics_content": output.ics_content,
+        "markdown_summary": output.markdown_summary,
+    }
 
 
 # =============================================================================
-# Tool 6: [확장 1] 미확정(TBD) 일정 날짜·시간대별 스트레스 시뮬레이션
+# Tool 5: [확장 1] 미확정(TBD) 일정 날짜·시간대별 스트레스 시뮬레이션
 # =============================================================================
 @mcp.tool()
 def simulate_tbd_impact(
@@ -282,11 +431,20 @@ def simulate_tbd_impact(
         assumed_duration_minutes=assumed_duration_minutes,
         max_taxi_budget_krw=max_taxi_budget_krw,
     )
-    return report.model_dump(mode="json")
+    return {
+        "session_id": report.session_id,
+        "tbd_event_id": report.tbd_event_id,
+        "tbd_title": report.tbd_title,
+        "safe_slots": report.safe_slots,
+        "adjustment_slots": report.adjustment_slots,
+        "conflict_drop_slots": report.conflict_drop_slots,
+        "recommendation": report.recommendation,
+        "markdown_summary": report.markdown_summary,
+    }
 
 
 # =============================================================================
-# Tool 7: [확장 2] D-Day 실행 타임라인 브리핑 + 비용·환불·준비물 감사 + 카톡 공유 요약
+# Tool 6: [확장 2] D-Day 실행 타임라인 브리핑 + 비용·환불·준비물 감사 (단독 호출용)
 # =============================================================================
 @mcp.tool()
 def generate_dday_briefing(
@@ -329,45 +487,61 @@ def generate_dday_briefing(
             travel_legs=legs,
             applied_levers=levers,
         )
-        return report.model_dump(mode="json")
+    else:
+        if not events:
+            raise ValueError("session_id 또는 확정 events 목록 중 하나를 반드시 전달해야 합니다.")
+        parsed_events = [Event.model_validate(item) for item in events]
+        legs = evaluate_travel_legs(parsed_events, default_origin=default_origin or "강남역")
+        report = build_dday_briefing(
+            session_id="stateless",
+            plan_label=plan_choice,
+            scheduled_events=parsed_events,
+            travel_legs=legs,
+        )
 
-    if not events:
-        raise ValueError("session_id 또는 확정 events 목록 중 하나를 반드시 전달해야 합니다.")
-
-    parsed_events = [Event.model_validate(item) for item in events]
-    legs = evaluate_travel_legs(parsed_events, default_origin=default_origin or "강남역")
-    report = build_dday_briefing(
-        session_id="stateless",
-        plan_label=plan_choice,
-        scheduled_events=parsed_events,
-        travel_legs=legs,
-    )
-    return report.model_dump(mode="json")
+    return {
+        "session_id": report.session_id,
+        "plan_label": report.plan_label,
+        "day_count": len(report.day_timelines),
+        "first_departure_origin": (
+            report.day_timelines[0].steps[0].location
+            if report.day_timelines and report.day_timelines[0].steps
+            else None
+        ),
+        "checklist_by_date": {
+            d.date_str: d.checklist_items for d in report.day_timelines if d.checklist_items
+        },
+        "cost_summary": report.cost_summary.model_dump(mode="json"),
+        "alerts": [a.model_dump(mode="json") for a in report.alerts],
+        "kakaotalk_share_text": report.kakaotalk_share_text,
+        "markdown_summary": report.markdown_summary,
+    }
 
 
 # =============================================================================
-# Tool 8: [확장 3] 공개 공고문 URL 본문·표 텍스트 안전 추출 (SSRF 차단)
+# Tool 7: [확장 3] 공개 공고문 URL 본문·표 텍스트 안전 추출 (SSRF 차단)
 # =============================================================================
 @mcp.tool()
 def fetch_announcement_url(
     url: str,
-    max_chars: int = 10000,
+    max_chars: int = 8000,
 ) -> dict[str, Any]:
     """[확장 3] 공개 공고 웹페이지 URL에서 일정 추출용 본문·표 텍스트를 안전하게 가져옵니다(차단 시 원문 복붙 안내)."""
-    safe_limit = max(500, min(20000, int(max_chars)))
+    safe_limit = max(500, min(15000, int(max_chars)))
     result = fetch_announcement_page(url, max_chars=safe_limit)
     return result.model_dump(mode="json")
 
 
 # =============================================================================
-# ASGI App 조립 (헬스체크 + 선택적 x-api-key 인증 미들웨어)
+# ASGI App 조립 (헬스체크 + .ics 직접 다운로드 + 선택적 x-api-key 인증 미들웨어)
 # =============================================================================
 class OptionalApiKeyMiddleware(BaseHTTPMiddleware):
-    """환경변수 MCP_API_KEY 설정 시 /mcp 요청의 x-api-key 헤더 검증."""
+    """환경변수 MCP_API_KEY 설정 시 /mcp 요청의 x-api-key 또는 Bearer 헤더 검증."""
 
     async def dispatch(self, request: Request, call_next: Any) -> Any:
         expected_key = get_settings().mcp_api_key.strip()
-        if expected_key and request.url.path != "/health":
+        path = request.url.path
+        if expected_key and path != "/health" and not path.startswith("/downloads/"):
             provided = request.headers.get("x-api-key", "").strip()
             if not provided:
                 auth_header = request.headers.get("authorization", "")
@@ -390,18 +564,40 @@ async def health_check(_request: Request) -> JSONResponse:
             "service": "bemyagent-schedule-mcp",
             "transport": "streamable-http",
             "kakao_api_configured": bool(settings.kakao_rest_api_key.strip()),
+            "odsay_api_configured": bool(settings.odsay_api_key.strip()),
             "mcp_auth_enabled": bool(settings.mcp_api_key.strip()),
         }
     )
 
 
+async def download_ics_file(request: Request) -> Response:
+    """세션에 생성된 표준 .ics 파일을 브라우저/클라이언트가 바로 다운로드할 수 있도록 제공."""
+    session_id = request.path_params.get("session_id", "")
+    plan_slug = request.path_params.get("plan_slug", "")
+    state = get_session(session_id)
+    if state is None or plan_slug not in state.generated_ics_by_plan:
+        return JSONResponse({"error": "ICS file not found for this session/plan"}, status_code=404)
+
+    ics_content = state.generated_ics_by_plan[plan_slug]
+    filename = f"confirmed_schedule_{plan_slug}.ics"
+    return Response(
+        content=ics_content.encode("utf-8"),
+        media_type="text/calendar; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 def create_app() -> Any:
-    """Streamable HTTP MCP + /health ASGI 앱 생성."""
+    """Streamable HTTP MCP + /health + /downloads/{session_id}/{plan_slug}.ics ASGI 앱 생성."""
     settings = get_settings()
     app = mcp.streamable_http_app(
         streamable_http_path="/mcp",
         stateless_http=True,
         host=settings.mcp_host,
+    )
+    app.routes.insert(
+        0,
+        Route("/downloads/{session_id}/{plan_slug}.ics", download_ics_file, methods=["GET"]),
     )
     app.routes.insert(0, Route("/health", health_check, methods=["GET"]))
     app.add_middleware(OptionalApiKeyMiddleware)

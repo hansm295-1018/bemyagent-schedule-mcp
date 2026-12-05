@@ -172,7 +172,7 @@ def _evaluate_assignment(
                 )
             )
 
-    # 날짜별 정렬 및 직접 시간 겹침 검사
+    # 날짜별 정렬 및 O(N) 단일 패스 겹침 검사 (기존 O(N^2) 이중 루프 제거)
     kept_sorted = sorted(
         kept,
         key=lambda pair: (
@@ -182,19 +182,15 @@ def _evaluate_assignment(
         ),
     )
 
-    for i in range(len(kept_sorted)):
-        t_a, o_a = kept_sorted[i]
-        for j in range(i + 1, len(kept_sorted)):
-            t_b, o_b = kept_sorted[j]
-            assert o_a.start_time is not None and o_b.start_time is not None
-            overlap = intervals_overlap_minutes(
-                o_a.start_time,
-                o_a.end_time or o_a.start_time,
-                o_b.start_time,
-                o_b.end_time or o_b.start_time,
-            )
-            if overlap > 0:
-                return None
+    max_end_so_far: Optional[datetime] = None
+    for _t, o_cur in kept_sorted:
+        assert o_cur.start_time is not None
+        cur_start = _ensure_kst(o_cur.start_time)
+        cur_end = _ensure_kst(o_cur.end_time or o_cur.start_time)
+        if max_end_so_far is not None and cur_start < max_end_so_far:
+            return None
+        if max_end_so_far is None or cur_end > max_end_so_far:
+            max_end_so_far = cur_end
 
     # 날짜별 오프라인 연속 쌍 이동·버퍼·택시 전환 검사
     by_day: dict[date, list[tuple[CandidateTask, TaskOption]]] = {}
@@ -303,16 +299,36 @@ def solve_component_exact(
     max_solutions: int = MAX_SOLUTIONS_PER_COMPONENT,
     max_taxi_budget_krw: Optional[int] = None,
 ) -> list[ComponentSolution]:
-    """단일 연결 날짜 컴포넌트에 대해 모든 유효 조합을 결정론적으로 탐색하고 상위 해를 반환."""
+    """단일 연결 날짜 컴포넌트에 대해 Branch & Bound 가지치기 기반 결정론적 전역 탐색 수행."""
     ordered_tasks = sorted(tasks, key=lambda t: t.task_id)
+    n = len(ordered_tasks)
+
+    # 남은 작업들의 최대 가능 중요도 합 (Branch & Bound 상한 계산용)
+    suffix_max = [0] * (n + 1)
+    for i in range(n - 1, -1, -1):
+        suffix_max[i] = suffix_max[i + 1] + ordered_tasks[i].importance_score
+
     solutions_by_sig: dict[
         tuple[tuple[str, ...], tuple[tuple[str, tuple[str, ...]], ...]], ComponentSolution
     ] = {}
     chosen: dict[str, TaskOption] = {}
     kept_intervals: list[tuple[datetime, datetime]] = []
+    # 경고 0건·추가비용 0원으로 달성된 최고 점수(이보다 낮은 점수는 비용/경고 트레이드오프로도 지배당함)
+    best_clean_score = -1
 
-    def _backtrack(idx: int) -> None:
-        if idx == len(ordered_tasks):
+    def _backtrack(idx: int, current_score: int) -> None:
+        nonlocal best_clean_score
+
+        # 무손실 Branch & Bound 가지치기:
+        # 이미 충분한 상위 해가 확보되었고, 남은 모든 일정을 다 담아도 무비용·무경고 최적해보다 점수가 낮으면 스킵
+        if (
+            best_clean_score >= 0
+            and len(solutions_by_sig) >= max_solutions
+            and current_score + suffix_max[idx] < best_clean_score
+        ):
+            return
+
+        if idx == n:
             sol = _evaluate_assignment(
                 ordered_tasks,
                 chosen,
@@ -324,6 +340,12 @@ def solve_component_exact(
                 prev = solutions_by_sig.get(sig)
                 if prev is None or sol.ranking_key() < prev.ranking_key():
                     solutions_by_sig[sig] = sol
+                if (
+                    sol.extra_cost_krw == 0
+                    and sol.warning_count == 0
+                    and sol.total_score > best_clean_score
+                ):
+                    best_clean_score = sol.total_score
             return
 
         task = ordered_tasks[idx]
@@ -338,13 +360,13 @@ def solve_component_exact(
                     continue
                 kept_intervals.append((opt.start_time, opt_end))
                 chosen[task.task_id] = opt
-                _backtrack(idx + 1)
+                _backtrack(idx + 1, current_score + task.importance_score)
                 kept_intervals.pop()
             else:
                 chosen[task.task_id] = opt
-                _backtrack(idx + 1)
+                _backtrack(idx + 1, current_score)
 
-    _backtrack(0)
+    _backtrack(0, 0)
     ranked = sorted(solutions_by_sig.values(), key=lambda s: s.ranking_key())
     return ranked[:max_solutions]
 

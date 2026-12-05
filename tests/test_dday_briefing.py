@@ -64,8 +64,8 @@ def test_december_hell_dday_briefing_plan_a_and_plan_b_audit(
     assert brief_a["cost_summary"]["confirmed_event_cost_krw"] == 50000
     assert brief_a["cost_summary"]["applied_taxi_cost_krw"] > 0
     assert brief_a["cost_summary"]["dropped_event_cost_at_risk_krw"] == 0
-    assert len(brief_a["day_timelines"]) >= 5
-    assert "신분증" in brief_a["day_timelines"][0]["checklist_items"]
+    assert brief_a["day_count"] >= 5
+    assert "신분증" in brief_a["checklist_by_date"]["2026-12-12"]
     assert "[Be My Agent 확정 일정 요약 — Plan A]" in brief_a["kakaotalk_share_text"]
 
     brief_b = generate_dday_briefing(plan_choice="Plan B", session_id=sid)

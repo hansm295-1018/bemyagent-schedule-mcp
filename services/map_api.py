@@ -37,6 +37,7 @@ from config import (
     KAKAO_MOBILITY_LIVE_URL,
     KST,
     MAP_API_TIMEOUT_SECONDS,
+    ODSAY_FAILURE_COOLDOWN_SECONDS,
     ODSAY_MEMORY_CACHE_TTL_SECONDS,
     ODSAY_TRANSIT_URL,
     get_settings,
@@ -138,9 +139,9 @@ def build_kakao_map_route_url(
     dest_name: str,
     dest_coord: Coordinates,
 ) -> str:
-    """카카오맵 원클릭 길찾기 바로가기 URL 생성 (API 키 불필요, 100% 결정론적)."""
-    clean_origin = re.sub(r"[/,]+", " ", _normalize_query(origin_name)).strip() or "출발지"
-    clean_dest = re.sub(r"[/,]+", " ", _normalize_query(dest_name)).strip() or "도착지"
+    """카카오맵 원클릭 길찾기 바로가기 URL 생성 (라벨 16자 제한으로 URL 퍼센트 인코딩 폭증 방지)."""
+    clean_origin = re.sub(r"[/,]+", " ", _normalize_query(origin_name)).strip()[:16] or "출발지"
+    clean_dest = re.sub(r"[/,]+", " ", _normalize_query(dest_name)).strip()[:16] or "도착지"
     return (
         f"https://map.kakao.com/link/from/{quote(clean_origin, safe='')},"
         f"{origin_coord.lat:.6f},{origin_coord.lng:.6f}"
@@ -556,7 +557,36 @@ class MapService:
         self.cache: TravelCache = cache or TravelCache(settings.travel_cache_path)
         self._odsay_cache = _OdsayMemoryCache()
         self._external_client = http_client
+        self._pooled_client: Optional[httpx.Client] = None
+        self._client_lock = Lock()
+        self._odsay_cooldown_until: float = 0.0
+        self._cooldown_lock = Lock()
         self._timeout = timeout_seconds
+
+    def _get_http_client(self) -> httpx.Client:
+        """Keep-Alive 커넥션 풀을 공유하는 영구 httpx.Client 반환 (매 요청 TLS 핸드셰이크 제거)."""
+        if self._external_client is not None:
+            return self._external_client
+        with self._client_lock:
+            if self._pooled_client is None:
+                self._pooled_client = httpx.Client(
+                    timeout=self._timeout,
+                    limits=httpx.Limits(max_connections=12, max_keepalive_connections=6),
+                )
+            return self._pooled_client
+
+    def _is_odsay_in_cooldown(self) -> bool:
+        with self._cooldown_lock:
+            return time.monotonic() < self._odsay_cooldown_until
+
+    def _trip_odsay_cooldown(self, reason: str) -> None:
+        with self._cooldown_lock:
+            self._odsay_cooldown_until = time.monotonic() + ODSAY_FAILURE_COOLDOWN_SECONDS
+        logger.warning(
+            "ODsay circuit breaker activated for %ss (%s)",
+            ODSAY_FAILURE_COOLDOWN_SECONDS,
+            reason,
+        )
 
     @property
     def _api_mode(self) -> str:
@@ -575,19 +605,16 @@ class MapService:
         *,
         headers: Optional[dict[str, str]] = None,
     ) -> Optional[dict[str, Any]]:
-        """단일 HTTP GET JSON 요청 실행 (오류 시 예외 전파 대신 None 반환)."""
+        """단일 HTTP GET JSON 요청 실행 (Keep-Alive 커넥션 풀 재사용, 오류 시 None 반환)."""
         req_headers = headers if headers is not None else self._kakao_headers()
         try:
-            if self._external_client is not None:
-                resp = self._external_client.get(
-                    url,
-                    params=params,
-                    headers=req_headers,
-                    timeout=self._timeout,
-                )
-            else:
-                with httpx.Client(timeout=self._timeout) as client:
-                    resp = client.get(url, params=params, headers=req_headers)
+            client = self._get_http_client()
+            resp = client.get(
+                url,
+                params=params,
+                headers=req_headers,
+                timeout=self._timeout,
+            )
 
             if resp.status_code != 200:
                 logger.warning(
@@ -602,17 +629,15 @@ class MapService:
             logger.warning("External API request failed for %s: %s", url, exc)
             return None
 
-    def _kakao_local_geocode(self, query: str) -> Optional[Coordinates]:
-        """카카오 로컬 주소 검색 → 키워드 검색 순으로 좌표 조회."""
-        if not self.api_key:
-            return None
+    @staticmethod
+    def _looks_like_street_address(query: str) -> bool:
+        """도로명·지번 주소 형태면 True, 역명·기관명 키워드면 False (불필요한 2회 호출 제거)."""
+        return bool(
+            re.search(r"(로|길|대로|동|읍|면|리)\s*\d+", query)
+            or re.search(r"(특별시|광역시|특별자치시|도)\s+\S+[시군구]", query)
+        )
 
-        candidates = [query]
-        stripped = _strip_parentheses(query)
-        if stripped and stripped != query:
-            candidates.append(stripped)
-
-        # 1) 도로명/지번 주소 검색 우선
+    def _search_address(self, candidates: list[str]) -> Optional[Coordinates]:
         for candidate in candidates:
             data = self._request_json(
                 KAKAO_LOCAL_ADDRESS_URL,
@@ -637,8 +662,9 @@ class MapService:
                     place_name=place_name,
                     source="kakao_local",
                 )
+        return None
 
-        # 2) 키워드 장소 검색 (역명, 대학교명, 건물명 등)
+    def _search_keyword(self, candidates: list[str]) -> Optional[Coordinates]:
         for candidate in candidates:
             data = self._request_json(
                 KAKAO_LOCAL_KEYWORD_URL,
@@ -659,8 +685,21 @@ class MapService:
                     place_name=doc.get("place_name") or candidate,
                     source="kakao_local",
                 )
-
         return None
+
+    def _kakao_local_geocode(self, query: str) -> Optional[Coordinates]:
+        """주소/키워드 형태를 먼저 판별해 불필요한 API 2회 호출을 방지하며 좌표 조회."""
+        if not self.api_key:
+            return None
+
+        candidates = [query]
+        stripped = _strip_parentheses(query)
+        if stripped and stripped != query:
+            candidates.append(stripped)
+
+        if self._looks_like_street_address(query):
+            return self._search_address(candidates) or self._search_keyword(candidates)
+        return self._search_keyword(candidates) or self._search_address(candidates)
 
     def geocode_place(self, query: str, *, use_cache: bool = True) -> Coordinates:
         """장소명/주소를 위·경도(`Coordinates`)로 결정론적 변환."""
@@ -786,7 +825,7 @@ class MapService:
                 transit_source="formula_fallback",
             )
 
-        if self.odsay_api_key:
+        if self.odsay_api_key and not self._is_odsay_in_cooldown():
             mem_key = (
                 f"{origin_coord.lat:.4f},{origin_coord.lng:.4f}->"
                 f"{dest_coord.lat:.4f},{dest_coord.lng:.4f}"
@@ -812,14 +851,20 @@ class MapService:
                 },
                 headers=headers,
             )
-            if data is not None:
+            if data is None:
+                self._trip_odsay_cooldown("network_or_http_error")
+            else:
                 parsed = parse_odsay_best_path(data)
                 if parsed is not None:
                     if use_cache:
                         self._odsay_cache.set(mem_key, parsed)
                     return parsed
-                if data.get("error"):
-                    logger.warning("ODsay API error payload: %s", data.get("error"))
+                err_obj = data.get("error")
+                if err_obj:
+                    err_str = str(err_obj)
+                    # -98(700m 이내 도보)은 단건 거리 특성일 뿐 장애가 아니므로 쿨다운 제외
+                    if "-98" not in err_str:
+                        self._trip_odsay_cooldown(err_str[:120])
 
         # ODsay 키 미설정 또는 API 실패 시 결정론적 거리 공식 Fallback
         fallback_min = compute_deterministic_transit_minutes(road_km)

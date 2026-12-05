@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     # Streamable HTTP 서버 바인딩
     mcp_host: str = "0.0.0.0"
     mcp_port: int = 8000
+    public_base_url: str = ""  # 배포 공개 URL (설정 시 .ics 절대 다운로드 링크 생성)
 
     # 이동시간 캐시 SQLite 경로 (동일 시나리오 재실행 일관성 보장)
     travel_cache_path: str = "cache/travel_cache.sqlite3"
@@ -71,8 +72,11 @@ ENTRY_BUFFER_BY_SUBTYPE: dict[str, int] = {
 # 대중교통 여유시간(Slack)이 이 값 미만이면 택시 소요시간 추가 조회 + 위험/과밀 판정
 TIGHT_SLACK_THRESHOLD_MINUTES: int = 30
 
-# 외부 지도 API 타임아웃 (초)
-MAP_API_TIMEOUT_SECONDS: float = 5.0
+# 외부 지도 API 타임아웃 (초) — 장애/지연 시 빠른 폴백
+MAP_API_TIMEOUT_SECONDS: float = 2.5
+
+# ODsay 오류/429 발생 시 재시도 차단 쿨다운 (초)
+ODSAY_FAILURE_COOLDOWN_SECONDS: int = 60
 
 
 # =============================================================================

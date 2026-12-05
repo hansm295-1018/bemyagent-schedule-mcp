@@ -609,3 +609,4 @@ class SessionState(BaseModel):
     travel_legs: list[TravelLegEvaluation] = Field(default_factory=list)
     conflict_report: Optional[ConflictReport] = None
     optimization_result: Optional[OptimizationResult] = None
+    generated_ics_by_plan: dict[str, str] = Field(default_factory=dict)

@@ -10,8 +10,9 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
-from typing import Optional
+from typing import Callable, Optional
 
 from config import (
     ENTRY_BUFFER_BY_SUBTYPE,
@@ -185,13 +186,46 @@ def evaluate_event_pair_leg(
     )
 
 
+def _evaluate_base_leg(
+    first_ev: Event,
+    default_origin: str,
+    svc: MapService,
+) -> TravelLegEvaluation:
+    effective_arrival, entry_buf = compute_effective_arrival_deadline(first_ev)
+    approx_dep = effective_arrival - timedelta(minutes=DEFAULT_BASE_DEPARTURE_LOOKBACK_MINUTES)
+    base_travel = svc.estimate_travel(
+        default_origin,
+        first_ev.location,  # type: ignore[arg-type]
+        approx_dep,
+        include_taxi=False,
+    )
+    recommended_departure = effective_arrival - timedelta(minutes=base_travel.transit_minutes)
+    return TravelLegEvaluation(
+        leg_id=f"LEG_BASE_TO_{first_ev.event_id}",
+        leg_type="base_to_event",
+        from_event_id=None,
+        to_event_id=first_ev.event_id,
+        from_title=default_origin,
+        to_title=first_ev.title,
+        departure_available_at=recommended_departure,
+        exit_buffer_minutes=0,
+        entry_buffer_minutes=entry_buf,
+        effective_arrival_deadline=effective_arrival,
+        travel=base_travel,
+        recommended_departure_at=recommended_departure,
+        slack_minutes_transit=0,
+        slack_minutes_taxi=None,
+        taxi_recommended=False,
+    )
+
+
 def evaluate_travel_legs(
     events: list[Event],
     default_origin: str = "강남역",
     *,
     map_service: Optional[MapService] = None,
 ) -> list[TravelLegEvaluation]:
-    """모든 오프라인 확정 일정에 대해 기준 출발지→첫 일정 및 같은 날 연속 일정 쌍(A→B)을 평가."""
+    """모든 오프라인 확정 일정에 대해 독립 구간들을 병렬 조회하되 결정론적 순서로 반환."""
     svc = map_service or get_default_map_service()
 
     by_date: dict[date, list[Event]] = defaultdict(list)
@@ -200,8 +234,7 @@ def evaluate_travel_legs(
             continue
         by_date[_ensure_kst(ev.start_time).date()].append(ev)
 
-    evaluations: list[TravelLegEvaluation] = []
-
+    tasks: list[Callable[[], TravelLegEvaluation]] = []
     for day in sorted(by_date.keys()):
         day_events = sorted(
             by_date[day],
@@ -211,43 +244,17 @@ def evaluate_travel_legs(
                 e.event_id,
             ),
         )
-
-        # 1) 기준 출발지 -> 해당 날짜 첫 오프라인 일정
         first_ev = day_events[0]
-        effective_arrival, entry_buf = compute_effective_arrival_deadline(first_ev)
-        approx_dep = effective_arrival - timedelta(minutes=DEFAULT_BASE_DEPARTURE_LOOKBACK_MINUTES)
-        base_travel = svc.estimate_travel(
-            default_origin,
-            first_ev.location,  # type: ignore[arg-type]
-            approx_dep,
-            include_taxi=False,
-        )
-        recommended_departure = effective_arrival - timedelta(minutes=base_travel.transit_minutes)
-
-        evaluations.append(
-            TravelLegEvaluation(
-                leg_id=f"LEG_BASE_TO_{first_ev.event_id}",
-                leg_type="base_to_event",
-                from_event_id=None,
-                to_event_id=first_ev.event_id,
-                from_title=default_origin,
-                to_title=first_ev.title,
-                departure_available_at=recommended_departure,
-                exit_buffer_minutes=0,
-                entry_buffer_minutes=entry_buf,
-                effective_arrival_deadline=effective_arrival,
-                travel=base_travel,
-                recommended_departure_at=recommended_departure,
-                slack_minutes_transit=0,
-                slack_minutes_taxi=None,
-                taxi_recommended=False,
-            )
-        )
-
-        # 2) 같은 날 연속된 오프라인 일정 쌍 (A -> B)
+        tasks.append(lambda fe=first_ev: _evaluate_base_leg(fe, default_origin, svc))
         for prev_ev, next_ev in zip(day_events, day_events[1:]):
-            evaluations.append(
-                evaluate_event_pair_leg(prev_ev, next_ev, map_service=svc)
+            tasks.append(
+                lambda pe=prev_ev, ne=next_ev: evaluate_event_pair_leg(pe, ne, map_service=svc)
             )
 
-    return evaluations
+    if len(tasks) <= 1:
+        return [fn() for fn in tasks]
+
+    # 독립 이동 구간 병렬 실행 (executor.map은 원래 tasks 순서대로 결정론적 반환 보장)
+    max_workers = min(4, len(tasks))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        return list(pool.map(lambda fn: fn(), tasks))

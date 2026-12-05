@@ -52,6 +52,7 @@ def upsert_session(
     travel_legs: Optional[list[TravelLegEvaluation]] = None,
     conflict_report: Optional[ConflictReport] = None,
     optimization_result: Optional[OptimizationResult] = None,
+    generated_ics: Optional[tuple[str, str]] = None,
 ) -> SessionState:
     """기존 세션을 부분 업데이트하거나 새로 생성."""
     sid = session_id or generate_session_id()
@@ -63,6 +64,7 @@ def upsert_session(
                 if origin_confirmed is not None
                 else bool(default_origin and default_origin.strip())
             )
+            ics_map = {generated_ics[0]: generated_ics[1]} if generated_ics else {}
             state = SessionState(
                 session_id=sid,
                 default_origin=(default_origin.strip() if default_origin and default_origin.strip() else "강남역"),
@@ -73,6 +75,7 @@ def upsert_session(
                 optimization_result=(
                     optimization_result.model_copy(deep=True) if optimization_result else None
                 ),
+                generated_ics_by_plan=ics_map,
             )
         else:
             state = existing.model_copy(deep=True)
@@ -90,6 +93,8 @@ def upsert_session(
                 state.conflict_report = conflict_report.model_copy(deep=True)
             if optimization_result is not None:
                 state.optimization_result = optimization_result.model_copy(deep=True)
+            if generated_ics is not None:
+                state.generated_ics_by_plan[generated_ics[0]] = generated_ics[1]
 
         _STORE[sid] = state
         return state.model_copy(deep=True)

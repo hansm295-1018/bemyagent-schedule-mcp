@@ -219,7 +219,8 @@ def test_build_ics_output_with_december_hell_preset_and_travel_leg() -> None:
     assert out.event_count == 8
     assert out.checkpoint_count > 0
     assert len(out.google_calendar_links) == 8
-    assert "권장 출발 시각: 07:29 KST" in out.ics_content
+    # RFC 5545 75바이트 줄바꿈 폴딩(\r\n ) 해제 후 본 일정 설명 확인
+    assert "권장 출발 시각: 07:29 KST" in out.ics_content.replace("\r\n ", "")
     assert "미확정(TBD) 보류 일정" in out.markdown_summary
     assert "```ics" in out.markdown_summary
 

@@ -105,15 +105,20 @@ def date_in_window(
 def find_direct_time_overlaps(
     blocks: Sequence[ScheduleBlock],
 ) -> list[tuple[ScheduleBlock, ScheduleBlock, int]]:
-    """확정 고정 일정(`is_fixed_event=True`) 쌍 중 시각이 직접 겹치는 쌍을 모두 반환."""
+    """확정 고정 일정(`is_fixed_event=True`) 쌍 중 시각이 직접 겹치는 쌍을 스위프라인 조기종료로 탐지."""
     fixed = sorted(
         (b for b in blocks if b.is_fixed_event),
         key=lambda b: (_ensure_kst(b.start_time), _ensure_kst(b.end_time), b.block_id),
     )
     overlaps: list[tuple[ScheduleBlock, ScheduleBlock, int]] = []
     for i in range(len(fixed)):
+        a = fixed[i]
+        a_end = _ensure_kst(a.end_time)
         for j in range(i + 1, len(fixed)):
-            a, b = fixed[i], fixed[j]
+            b = fixed[j]
+            # start_time 오름차순 정렬이므로 b.start >= a.end 이후는 겹침 불가능 -> 즉시 종료
+            if _ensure_kst(b.start_time) >= a_end:
+                break
             mins = intervals_overlap_minutes(a.start_time, a.end_time, b.start_time, b.end_time)
             if mins > 0:
                 overlaps.append((a, b, mins))

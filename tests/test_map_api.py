@@ -164,7 +164,8 @@ def test_mock_kakao_local_and_mobility_future_directions_with_cache(tmp_path: Pa
     assert first.dest_coord.place_name == "연세대학교 신촌캠퍼스"
 
     call_count_after_first = len(calls)
-    assert call_count_after_first == 4  # addr hit + addr miss + keyword hit + future directions
+    # 주소/키워드 선분류로 '연세대학교'가 불필요한 address 미스 없이 바로 keyword로 1회 조회 -> 총 3회!
+    assert call_count_after_first == 3
 
     # 새 MapService 인스턴스가 동일 SQLite 캐시를 열어도 외부 HTTP 호출 0회로 동일 결과 반환
     svc2 = MapService(
@@ -473,3 +474,21 @@ def test_odsay_integration_memory_cache_referer_and_fallback(tmp_path: Path) -> 
     assert fallback.transit_source == "formula_fallback"
     assert fallback.transit_minutes > 0
     assert fallback.kakao_map_url.startswith("https://map.kakao.com/link/from/")
+
+    # ODsay 오류 직후 쿨다운(Circuit Breaker) 발동 확인: 다른 구간 조회 시 ODsay HTTP 재호출 0회
+    err_calls = 0
+
+    def counting_error_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal err_calls
+        err_calls += 1
+        return httpx.Response(200, json={"error": [{"code": "429", "message": "Daily quota exceeded"}]})
+
+    svc_cb = MapService(
+        api_key="",
+        odsay_api_key="quota_exceeded_key",
+        cache=TravelCache(":memory:"),
+        http_client=httpx.Client(transport=httpx.MockTransport(counting_error_handler)),
+    )
+    svc_cb.estimate_travel("코엑스", "잠실역", dep, include_taxi=False)
+    svc_cb.estimate_travel("고려대학교", "연세대학교", dep, include_taxi=False)
+    assert err_calls == 1  # 첫 429 이후 쿨다운으로 2번째 구간은 즉시 폴백

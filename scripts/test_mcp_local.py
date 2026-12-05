@@ -195,9 +195,15 @@ def main() -> int:
             session_id = t1_data["session_id"]
             scores = t1_data["preset"]["default_importance_scores"]
             print(
-                f"세션 발급: {session_id} | 일정 수: {len(t1_data['preset']['events'])}건 | "
+                f"세션 발급: {session_id} | 일정 수: {t1_data['preset']['event_count']}건 | "
                 f"출발지: {t1_data['preset']['default_origin']}"
             )
+            if "diagnosis" in t1_data:
+                diag = t1_data["diagnosis"]
+                print(
+                    f"  -> 1-Shot 즉시 진단 완료: 물리적 불가 {diag['impossible_count']}건, "
+                    f"위험/과밀 {diag['warning_count']}건"
+                )
             _pause(args.step)
 
             # -----------------------------------------------------------------
@@ -283,12 +289,10 @@ def main() -> int:
             t5_data = _extract_tool_json(rpc_t5)
             print(
                 f"파일명: {t5_data['filename']} | 확정 본 일정: {t5_data['event_count']}건 | "
-                f"자동 체크포인트(D-7/3/1): {t5_data['checkpoint_count']}건"
+                f"자동 체크포인트(D-7/3/1): {t5_data['checkpoint_count']}건 | "
+                f"구글 캘린더 링크: {t5_data.get('google_calendar_link_count', 0)}건 | "
+                f"다운로드: {t5_data.get('download_url') or t5_data.get('download_path')}"
             )
-            if t5_data["google_calendar_links"]:
-                first_link = t5_data["google_calendar_links"][0]
-                print(f"첫 번째 구글 캘린더 링크 ({first_link['title']}):")
-                print(f"  {first_link['url'][:120]}...")
             print("\n모든 7단계 MCP Streamable HTTP 호출 테스트를 정상 통과했습니다.")
             return 0
 

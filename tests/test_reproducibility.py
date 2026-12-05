@@ -32,15 +32,24 @@ def test_ten_runs_identical_reproducibility(monkeypatch: pytest.MonkeyPatch) -> 
         isolated_map = MapService(api_key="", odsay_api_key="", cache=TravelCache(":memory:"))
         monkeypatch.setattr(map_api_module, "_DEFAULT_SERVICE", isolated_map)
 
-        loaded = load_preset_scenario(preset_id="jobseeker_hell", session_id="repro_fixed_session")
+        loaded = load_preset_scenario(
+            preset_id="jobseeker_hell",
+            session_id="repro_fixed_session",
+            run_diagnosis=True,
+        )
         sid = loaded["session_id"]
         scores = loaded["preset"]["default_importance_scores"]
 
-        conflict_report = evaluate_conflicts(session_id=sid)
+        conflict_report = loaded["diagnosis"]
         plan_result = optimize_schedule_plan(session_id=sid, importance_scores=scores)
         tbd_report = simulate_tbd_impact(session_id=sid, importance_scores=scores)
         dday_briefing = generate_dday_briefing(session_id=sid, plan_choice="Plan A")
-        ics_result = generate_ics_output(session_id=sid, plan_choice="Plan A")
+        ics_result = generate_ics_output(
+            session_id=sid,
+            plan_choice="Plan A",
+            include_briefing=True,
+            include_raw_ics=True,
+        )
 
         # 핵심 산출물 정상 생성 확인
         assert conflict_report["impossible_count"] >= 2
