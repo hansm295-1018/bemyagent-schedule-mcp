@@ -23,14 +23,13 @@ bemyagent-schedule-mcp/
 │   ├── planner_engine.py       # [파트 B - F4] 중요도(1~5점) 최대화 Plan A/B, 4대 레버, What-If·Diff 비교
 │   ├── tbd_simulator.py        # [파트 B - 확장1] 미확정(TBD) 날짜·오전/오후 스트레스 시뮬레이션
 │   ├── dday_briefing.py        # [파트 B - 확장2] D-Day 타임라인·비용/환불/준비물 감사·연락 초안·카톡 요약
-│   ├── url_fetcher.py          # [파트 B - 확장3] SSRF 방어 기반 공개 공고(HTML·PDF) URL·iCal(.ics) 피드 추출
-│   ├── pdf_extractor.py        # [파트 B - 확장3] 대용량 모집요강 PDF 목차·키워드 기반 2-Pass 선택 페이지 발췌
+│   ├── url_fetcher.py          # [파트 B - 확장3] SSRF 방어 기반 공개 공고 HTML URL·iCal(.ics) 피드 안전 수집
 │   └── ics_builder.py          # [파트 B - F5] 표준 .ics(KST/VALARM/D-1 22:00/포기 환불 보존) & 구글 링크
 ├── presets/
 │   ├── jobseeker_hell.json     # [파트 A/B - F6] 취준생·대학생 편 원클릭 시연 데이터
 │   └── exam_hell.json          # [파트 A/B - F6] 수험생·입시 편 원클릭 시연 데이터
 ├── prompts/
-│   └── system_prompt.md        # [파트 A] 카카오 빌더 에이전트 카드용 시스템 프롬프트 (7개 툴)
+│   └── system_prompt.md        # [파트 A] 카카오 빌더 에이전트 카드용 시스템 프롬프트 (7개 툴 + PDF/이미지 첨부)
 ├── docs/
 │   └── external_resources_evidence.md # [제출용] 외부 API·데이터·오픈소스 권리/이용조건 증빙 초안
 └── tests/

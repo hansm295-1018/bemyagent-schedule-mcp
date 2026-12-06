@@ -860,27 +860,16 @@ def generate_dday_briefing(
 
 
 # =============================================================================
-# Tool 7: [확장 3] 공개 공고문 URL(HTML·PDF) 본문·표·선택 페이지 안전 추출 (SSRF 차단)
+# Tool 7: [확장 3] 공개 공고문 URL 본문·표 텍스트 안전 추출 (SSRF 차단)
 # =============================================================================
 @mcp.tool()
 def fetch_announcement_url(
     url: str,
-    target_keyword: Optional[str] = None,
-    page_range: Optional[str] = None,
     max_chars: int = 4200,
 ) -> dict[str, Any]:
-    """[확장 3] 공개 공고 HTML 또는 PDF URL에서 일정 추출용 핵심 본문·표를 안전하게 가져옵니다.
-
-    - 대용량 모집요강 PDF URL은 목차·북마크·일정 밀도 채점으로 핵심 3~4페이지만 `[p.N]` 번호와 함께 발췌합니다.
-    - 특정 전형·학과만 보려면 `target_keyword`(예: "논술", "컴퓨터공학")를, 특정 쪽만 보려면 `page_range`(예: "14-16")를 전달하세요.
-    """
+    """[확장 3] 공개 공고 웹페이지 URL에서 일정 추출용 본문·표 텍스트를 안전하게 가져옵니다(차단 시 PDF·캡처·복붙 안내)."""
     safe_limit = max(500, min(4800, int(max_chars)))
-    result = fetch_announcement_page(
-        url,
-        target_keyword=target_keyword,
-        page_range=page_range,
-        max_chars=safe_limit,
-    )
+    result = fetch_announcement_page(url, max_chars=safe_limit)
     return result.model_dump(mode="json")
 
 
