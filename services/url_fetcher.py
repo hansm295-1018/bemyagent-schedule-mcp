@@ -17,10 +17,16 @@ from urllib.parse import urlparse
 import httpx
 
 from models.schemas import UrlFetchResult
+from services.pdf_extractor import (
+    DEFAULT_MAX_SELECTED_PAGES,
+    MAX_PDF_BYTES,
+    extract_smart_pdf_from_bytes,
+)
 
 FETCH_TIMEOUT_SECONDS = 6.0
-MAX_RESPONSE_BYTES = 1_000_000  # 1MB 상한
-DEFAULT_MAX_CHARS = 10_000
+PDF_FETCH_TIMEOUT_SECONDS = 10.0
+MAX_RESPONSE_BYTES = 1_000_000  # HTML/텍스트 1MB 상한
+DEFAULT_MAX_CHARS = 4_200       # 카카오 빌더 ~6,000자 잘림 방지 기본 상한
 MIN_USEFUL_TEXT_CHARS = 40
 
 BLOCKED_HOSTNAMES = frozenset({"localhost", "ip6-localhost", "ip6-loopback"})
@@ -185,11 +191,15 @@ def extract_clean_text_from_html(html_text: str, *, max_chars: int = DEFAULT_MAX
 def fetch_announcement_page(
     url: str,
     *,
+    target_keyword: Optional[str] = None,
+    page_range: Optional[str] = None,
     max_chars: int = DEFAULT_MAX_CHARS,
+    max_pages: int = DEFAULT_MAX_SELECTED_PAGES,
     http_client: Optional[httpx.Client] = None,
     resolve_dns: bool = True,
+    pdf_reader_factory: Optional[object] = None,
 ) -> UrlFetchResult:
-    """공개 공고문 URL의 텍스트·표를 안전하게 추출 (차단·오류 시 폴백 가이드 반환)."""
+    """공개 공고문 HTML·텍스트·PDF URL의 본문·표를 안전하게 추출 (대용량 PDF는 목차·키워드 기반 핵심 페이지만 선별)."""
     cleaned_url = url.strip()
     is_valid, reason = validate_public_http_url(cleaned_url, resolve_dns=resolve_dns)
     if not is_valid:
@@ -202,9 +212,12 @@ def fetch_announcement_page(
 
     headers = {
         "User-Agent": "BeMyAgent-Schedule-MCP/1.0 (+https://arena.aifactory.space/bemyagent)",
-        "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5",
+        "Accept": "text/html,application/xhtml+xml,application/pdf,text/plain;q=0.9,*/*;q=0.5",
         "Accept-Language": "ko-KR,ko;q=0.9,en;q=0.5",
     }
+
+    url_looks_pdf = urlparse(cleaned_url).path.lower().endswith(".pdf")
+    read_timeout = PDF_FETCH_TIMEOUT_SECONDS if url_looks_pdf else FETCH_TIMEOUT_SECONDS
 
     try:
         if http_client is not None:
@@ -212,11 +225,45 @@ def fetch_announcement_page(
                 cleaned_url,
                 headers=headers,
                 follow_redirects=True,
-                timeout=FETCH_TIMEOUT_SECONDS,
+                timeout=read_timeout,
             )
+            status_code = resp.status_code
+            final_url = str(resp.url)
+            content_type = resp.headers.get("content-type", "").lower()
+            encoding = resp.encoding or "utf-8"
+            is_pdf_hint = (
+                "application/pdf" in content_type
+                or "application/octet-stream" in content_type
+                or url_looks_pdf
+                or urlparse(final_url).path.lower().endswith(".pdf")
+            )
+            cap = MAX_PDF_BYTES if is_pdf_hint else MAX_RESPONSE_BYTES
+            raw_bytes = resp.content[: cap + 1]
         else:
-            with httpx.Client(timeout=FETCH_TIMEOUT_SECONDS, follow_redirects=True) as client:
-                resp = client.get(cleaned_url, headers=headers)
+            with httpx.Client(timeout=PDF_FETCH_TIMEOUT_SECONDS, follow_redirects=True) as client:
+                with client.stream("GET", cleaned_url, headers=headers) as resp:
+                    status_code = resp.status_code
+                    final_url = str(resp.url)
+                    content_type = resp.headers.get("content-type", "").lower()
+                    encoding = resp.encoding or "utf-8"
+                    is_pdf_hint = (
+                        "application/pdf" in content_type
+                        or "application/octet-stream" in content_type
+                        or url_looks_pdf
+                        or urlparse(final_url).path.lower().endswith(".pdf")
+                    )
+                    cap = MAX_PDF_BYTES if is_pdf_hint else MAX_RESPONSE_BYTES
+                    chunks: list[bytes] = []
+                    total = 0
+                    for chunk in resp.iter_bytes():
+                        if not chunk:
+                            continue
+                        remaining = (cap + 1) - total
+                        if remaining <= 0:
+                            break
+                        chunks.append(chunk[:remaining])
+                        total += len(chunks[-1])
+                    raw_bytes = b"".join(chunks)
     except Exception as exc:  # noqa: BLE001
         return UrlFetchResult(
             url=cleaned_url,
@@ -225,7 +272,6 @@ def fetch_announcement_page(
             fallback_guide=DEFAULT_FALLBACK_GUIDE,
         )
 
-    final_url = str(resp.url)
     # 리다이렉트 목적지가 내부망으로 튀었는지 재검증 (SSRF redirect bypass 차단)
     if final_url != cleaned_url:
         redir_ok, redir_reason = validate_public_http_url(final_url, resolve_dns=resolve_dns)
@@ -234,41 +280,82 @@ def fetch_announcement_page(
                 url=cleaned_url,
                 final_url=final_url,
                 ok=False,
-                status_code=resp.status_code,
+                status_code=status_code,
                 error_reason=f"리다이렉트 차단: {redir_reason}",
                 fallback_guide=DEFAULT_FALLBACK_GUIDE,
             )
 
-    if resp.status_code != 200:
+    if status_code != 200:
         return UrlFetchResult(
             url=cleaned_url,
             final_url=final_url,
             ok=False,
-            status_code=resp.status_code,
-            error_reason=f"HTTP {resp.status_code} 응답으로 본문을 가져올 수 없습니다.",
+            status_code=status_code,
+            error_reason=f"HTTP {status_code} 응답으로 본문을 가져올 수 없습니다.",
             fallback_guide=DEFAULT_FALLBACK_GUIDE,
         )
 
-    raw_bytes = resp.content[:MAX_RESPONSE_BYTES]
-    content_type = resp.headers.get("content-type", "").lower()
-    if "application/pdf" in content_type or "application/octet-stream" in content_type:
+    # PDF 응답 감지 (Content-Type 또는 파일 시그니처 %PDF-)
+    if "application/pdf" in content_type or raw_bytes.lstrip().startswith(b"%PDF-"):
+        if len(raw_bytes) > MAX_PDF_BYTES:
+            return UrlFetchResult(
+                url=cleaned_url,
+                final_url=final_url,
+                ok=False,
+                status_code=status_code,
+                source_format="pdf",
+                error_reason=f"PDF 크기가 {MAX_PDF_BYTES // 1_000_000}MB 상한을 초과했습니다.",
+                fallback_guide=(
+                    "대용량 모집요강 PDF입니다. 일정표·유의사항 페이지만 발췌해 "
+                    "PDF 파일을 채팅 첨부 기능으로 올리거나 텍스트를 붙여넣어 주세요."
+                ),
+            )
+        pdf_res = extract_smart_pdf_from_bytes(
+            raw_bytes,
+            target_keyword=target_keyword,
+            page_range=page_range,
+            max_chars=max_chars,
+            max_pages=max_pages,
+            reader_factory=pdf_reader_factory,  # type: ignore[arg-type]
+        )
+        return UrlFetchResult(
+            url=cleaned_url,
+            final_url=final_url,
+            ok=pdf_res.ok,
+            status_code=status_code,
+            source_format="pdf",
+            title=pdf_res.title,
+            total_pages=pdf_res.total_pages or None,
+            selected_pages=pdf_res.selected_pages,
+            toc_preview=pdf_res.toc_preview,
+            extracted_text=pdf_res.extracted_text,
+            char_count=len(pdf_res.extracted_text),
+            truncated=pdf_res.truncated,
+            fallback_guide=pdf_res.fallback_guide,
+            error_reason=pdf_res.error_reason,
+        )
+
+    if "application/octet-stream" in content_type:
         return UrlFetchResult(
             url=cleaned_url,
             final_url=final_url,
             ok=False,
-            status_code=resp.status_code,
-            error_reason="PDF 또는 바이너리 파일 링크입니다.",
+            status_code=status_code,
+            error_reason="지원하지 않는 바이너리 파일 링크입니다.",
             fallback_guide="해당 PDF 파일을 채팅 첨부 기능으로 직접 올려주시거나 주요 일정 텍스트를 붙여넣어 주세요.",
         )
 
-    decoded = raw_bytes.decode(resp.encoding or "utf-8", errors="replace")
+    raw_bytes = raw_bytes[:MAX_RESPONSE_BYTES]
+    decoded = raw_bytes.decode(encoding, errors="replace")
     if "text/plain" in content_type:
+        source_fmt = "text"
         title = ""
         text = decoded.strip()
         truncated = len(text) > max_chars
         if truncated:
             text = text[:max_chars].rstrip()
     else:
+        source_fmt = "html"
         title, text, truncated = extract_clean_text_from_html(decoded, max_chars=max_chars)
 
     if len(text) < MIN_USEFUL_TEXT_CHARS:
@@ -276,7 +363,8 @@ def fetch_announcement_page(
             url=cleaned_url,
             final_url=final_url,
             ok=False,
-            status_code=resp.status_code,
+            status_code=status_code,
+            source_format=source_fmt,
             title=title,
             extracted_text=text,
             char_count=len(text),
@@ -289,7 +377,8 @@ def fetch_announcement_page(
         url=cleaned_url,
         final_url=final_url,
         ok=True,
-        status_code=resp.status_code,
+        status_code=status_code,
+        source_format=source_fmt,
         title=title,
         extracted_text=text,
         char_count=len(text),

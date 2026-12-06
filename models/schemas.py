@@ -1040,13 +1040,17 @@ class DdayBriefingReport(BaseModel):
 # [확장 3] 안전한 공고 URL 본문 추출 스키마
 # =============================================================================
 class UrlFetchResult(BaseModel):
-    """[확장 3] 공개 공고 웹페이지 본문 추출 결과 (실패 시 원문 복붙 안내 포함)."""
+    """[확장 3] 공개 공고 웹페이지·PDF 본문 추출 결과 (실패 시 원문 복붙 안내 포함)."""
 
     url: str
     final_url: str = ""
     ok: bool = False
     status_code: Optional[int] = None
+    source_format: Literal["html", "text", "pdf"] = "html"
     title: str = ""
+    total_pages: Optional[int] = None
+    selected_pages: list[int] = Field(default_factory=list)
+    toc_preview: list[str] = Field(default_factory=list)
     extracted_text: str = ""
     char_count: int = Field(default=0, ge=0)
     truncated: bool = False

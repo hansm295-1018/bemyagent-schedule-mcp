@@ -27,7 +27,7 @@
 | **ODsay LAB 대중교통 길찾기 API** (`searchPubTransPathT`) | 아로정보기술 / ODsay LAB (`https://lab.odsay.com`) | 연속 오프라인 일정 간 도보·지하철·버스 단계별 상세 경로, 환승 횟수, 총 소요시간, 예상 요금 산출 | Basic 무료 플랜(개인·학생·5인 이하 팀 대상, 일 1,000건) 이용. ODsay 이용약관(데이터 대량 영구 저장 금지) 준수를 위해 경로 응답을 영구 DB(SQLite)에 저장하지 않고 단기 메모리 캐시(15분 TTL)로만 사용하며, 오류·한도 초과 시 자체 거리 공식으로 자동 폴백. |
 | **카카오맵 길찾기 URL 링크** (`map.kakao.com/link/...`) | (주)카카오 (`https://apis.map.kakao.com`) | 사용자가 클릭 시 카카오맵에서 실시간 경로를 바로 확인할 수 있는 바로가기 URL 생성 | 공식 공개 URL 스킴 사용 (별도 크롤링·스크래핑·API 키 없음). |
 | **구글 캘린더 일정 등록 URL** (`calendar.google.com/calendar/render`) | Google (`https://calendar.google.com`) | 확정 일정별 원클릭 캘린더 등록 템플릿 URL 생성 (`ctz=Asia/Seoul`) | 공개 표준 템플릿 URL 파라미터 생성 방식 (별도 OAuth 로그인·스크래핑 없음). |
-| **공개 공고·표준 iCal URL 조회** (`fetch_announcement_url`, `existing_ics_url`) | 사용자 입력 공개 HTTP/HTTPS/webcal URL | 공개 공고문 HTML 본문·표 추출 및 표준 `.ics` 피드 병합 | SSRF 내부망/사설 IP/메타데이터 대역 차단, 1MB(HTML)/2MB(`.ics`) 응답 크기 상한 및 6초 타임아웃 적용. |
+| **공개 공고(HTML·PDF)·표준 iCal URL 조회** (`fetch_announcement_url`, `existing_ics_url`) | 사용자 입력 공개 HTTP/HTTPS/webcal URL | 공개 공고문 HTML 본문·표 추출, 대용량 PDF 목차·키워드 기반 핵심 페이지 선별 발췌 및 표준 `.ics` 피드 병합 | SSRF 내부망/사설 IP/메타데이터 대역 차단, 1MB(HTML)/2MB(`.ics`)/12MB(PDF) 응답 크기 상한 및 타임아웃 적용. |
 | **MCP 서버 호스팅** (카카오 빌더 Git 소스 빌드 또는 Render) | 카카오 빌더(`builder.be-myagent.ai`) / Render(`https://render.com`) | Streamable HTTP MCP 서버 운영 및 `.ics` 다운로드 엔드포인트 제공 | 무료·공모전 제공 크레딧 범위 내 운영. 최종 제출 시 실제 연결된 운영 호스팅 기준으로 확정 기재. |
 
 *(※ 파트 A에서 빌더 내 `운영자 제공` LLM 모델 외 외부 모델 커넥터나 추가 API를 연동할 경우 이 표에 추가 기재)*
@@ -57,6 +57,7 @@
 | `httpx` | 0.29.0 | BSD-3-Clause | `https://github.com/encode/httpx` | 카카오·ODsay 외부 REST API HTTP 클라이언트 |
 | `python-dotenv` | 1.2.4 | BSD-3-Clause | `https://github.com/theskumar/python-dotenv` | 로컬 개발 환경 `.env` 로드 |
 | `icalendar` | 7.3.2 | BSD-2-Clause | `https://icalendar.readthedocs.io/en/stable/` | RFC 5545 표준 `.ics` 파일 생성(`VTIMEZONE`, `VALARM`) 및 파싱 |
+| `pypdf` | >=5.0.0 | BSD-3-Clause | `https://github.com/py-pdf/pypdf` | 공개 모집요강 PDF URL 목차·북마크·키워드 기반 선택 페이지 텍스트 추출 |
 | `uvicorn` | 0.55.0 | BSD-3-Clause | `https://uvicorn.dev/` | ASGI HTTP 서버 실행 |
 | `starlette` | 1.10.0 | BSD-3-Clause | `https://github.com/Kludex/starlette` | `/health` 라우팅 및 `x-api-key` 인증 미들웨어 |
 | `tzdata` | 2026.6 | Apache-2.0 | `https://github.com/python/tzdata` | OS 독립 `Asia/Seoul` IANA 타임존 데이터 제공 |
