@@ -4,6 +4,7 @@ pydantic-settings>=2.7.0
 httpx>=0.28.0
 python-dotenv>=1.0.1
 icalendar>=6.1.0
+pypdf>=5.0.0
 uvicorn>=0.34.0
 starlette>=0.46.0
 tzdata>=2024.2
