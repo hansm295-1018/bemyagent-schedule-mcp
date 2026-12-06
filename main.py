@@ -1,4 +1,4 @@
-"""[Part A/공통] MCPServer(Streamable HTTP) 진입점, 6개 MCP Tool 및 .ics 다운로드 엔드포인트.
+"""[Part A/공통] MCPServer(Streamable HTTP) 진입점, 7개 MCP Tool 및 .ics 다운로드 엔드포인트.
 
 카카오 빌더(`builder.be-myagent.ai`) 연동 및 고속 응답 최적화 규격:
 - 전송 프로토콜: Streamable HTTP (`/mcp`)
@@ -39,7 +39,7 @@ from services.ics_builder import (
 from services.planner_engine import optimize_schedule
 from services.session_store import get_session, upsert_session
 from services.tbd_simulator import simulate_tbd_event_impact
-from services.url_fetcher import fetch_ics_url
+from services.url_fetcher import fetch_announcement_page, fetch_ics_url
 
 PRESETS_DIR = Path(__file__).resolve().parent / "presets"
 PRESET_ALIASES: dict[str, str] = {
@@ -857,6 +857,20 @@ def generate_dday_briefing(
         }
     except (ValidationError, ValueError) as exc:
         return _tool_error_payload("generate_dday_briefing", exc)
+
+
+# =============================================================================
+# Tool 7: [확장 3] 공개 공고문 URL 본문·표 텍스트 안전 추출 (SSRF 차단)
+# =============================================================================
+@mcp.tool()
+def fetch_announcement_url(
+    url: str,
+    max_chars: int = 4200,
+) -> dict[str, Any]:
+    """[확장 3] 공개 공고 웹페이지 URL에서 일정 추출용 본문·표 텍스트를 안전하게 가져옵니다(차단 시 PDF·캡처·복붙 안내)."""
+    safe_limit = max(500, min(4800, int(max_chars)))
+    result = fetch_announcement_page(url, max_chars=safe_limit)
+    return result.model_dump(mode="json")
 
 
 # =============================================================================

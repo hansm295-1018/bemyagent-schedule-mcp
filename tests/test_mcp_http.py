@@ -54,7 +54,7 @@ def test_mcp_http_initialize_list_and_call_tool() -> None:
         )
         assert r_list.status_code == 200
         tools = _parse_sse_or_json(r_list)["result"]["tools"]
-        assert len(tools) == 6
+        assert len(tools) == 7
 
         r_call = client.post(
             "/mcp",

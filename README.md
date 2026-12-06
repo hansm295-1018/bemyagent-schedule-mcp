@@ -10,7 +10,7 @@
 
 ```text
 bemyagent-schedule-mcp/
-├── main.py                     # [파트 A] MCPServer(Streamable HTTP) 진입점 & 6개 MCP Tool 등록
+├── main.py                     # [파트 A] MCPServer(Streamable HTTP) 진입점 & 7개 MCP Tool 등록
 ├── config.py                   # [공통] 환경변수(.env) 및 결정론적 버퍼·충돌 상수
 ├── models/
 │   └── schemas.py              # [공통 계약] 파트 A↔B 합의 Pydantic 입출력 스키마
@@ -23,17 +23,17 @@ bemyagent-schedule-mcp/
 │   ├── planner_engine.py       # [파트 B - F4] 중요도(1~5점) 최대화 Plan A/B, 4대 레버, What-If·Diff 비교
 │   ├── tbd_simulator.py        # [파트 B - 확장1] 미확정(TBD) 날짜·오전/오후 스트레스 시뮬레이션
 │   ├── dday_briefing.py        # [파트 B - 확장2] D-Day 타임라인·비용/환불/준비물 감사·연락 초안·카톡 요약
-│   ├── url_fetcher.py          # [파트 B] SSRF 방어 기반 표준 iCal(.ics / webcal://) URL 안전 수집
+│   ├── url_fetcher.py          # [파트 B - 확장3] SSRF 방어 기반 공개 공고 HTML URL·iCal(.ics) 피드 안전 수집
 │   └── ics_builder.py          # [파트 B - F5] 표준 .ics(KST/VALARM/D-1 22:00/포기 환불 보존) & 구글 링크
 ├── presets/
 │   ├── jobseeker_hell.json     # [파트 A/B - F6] 취준생·대학생 편 원클릭 시연 데이터
 │   └── exam_hell.json          # [파트 A/B - F6] 수험생·입시 편 원클릭 시연 데이터
 ├── prompts/
-│   └── system_prompt.md        # [파트 A] 카카오 빌더 에이전트 카드용 시스템 프롬프트 (6개 툴 + PDF/이미지 첨부)
+│   └── system_prompt.md        # [파트 A] 카카오 빌더 에이전트 카드용 시스템 프롬프트 (7개 툴 + PDF/이미지 첨부)
 ├── docs/
 │   └── external_resources_evidence.md # [제출용] 외부 API·데이터·오픈소스 권리/이용조건 증빙 초안
 └── tests/
-    ├── test_schemas.py         # [공통] 표준 JSON 규격 및 6개 MCP 툴 등록 검증
+    ├── test_schemas.py         # [공통] 표준 JSON 규격 및 7개 MCP 툴 등록 검증
     └── test_reproducibility.py # [파트 B/공통] 6단계 전체 파이프라인 10회 반복 100% 일치 검증
 ```
 

@@ -27,7 +27,7 @@
 | **ODsay LAB 대중교통 길찾기 API** (`searchPubTransPathT`) | 아로정보기술 / ODsay LAB (`https://lab.odsay.com`) | 연속 오프라인 일정 간 도보·지하철·버스 단계별 상세 경로, 환승 횟수, 총 소요시간, 예상 요금 산출 | Basic 무료 플랜(개인·학생·5인 이하 팀 대상, 일 1,000건) 이용. ODsay 이용약관(데이터 대량 영구 저장 금지) 준수를 위해 경로 응답을 영구 DB(SQLite)에 저장하지 않고 단기 메모리 캐시(15분 TTL)로만 사용하며, 오류·한도 초과 시 자체 거리 공식으로 자동 폴백. |
 | **카카오맵 길찾기 URL 링크** (`map.kakao.com/link/...`) | (주)카카오 (`https://apis.map.kakao.com`) | 사용자가 클릭 시 카카오맵에서 실시간 경로를 바로 확인할 수 있는 바로가기 URL 생성 | 공식 공개 URL 스킴 사용 (별도 크롤링·스크래핑·API 키 없음). |
 | **구글 캘린더 일정 등록 URL** (`calendar.google.com/calendar/render`) | Google (`https://calendar.google.com`) | 확정 일정별 원클릭 캘린더 등록 템플릿 URL 생성 (`ctz=Asia/Seoul`) | 공개 표준 템플릿 URL 파라미터 생성 방식 (별도 OAuth 로그인·스크래핑 없음). |
-| **표준 iCal 캘린더 피드 URL 조회** (`existing_ics_url`) | 사용자 입력 공개/비공개 HTTP/HTTPS/`webcal://` `.ics` 주소 | 구글/애플/학사일정 `.ics` 피드를 공고 기간(±7일)만 선별 병합 | SSRF 내부망/사설 IP/메타데이터 대역 차단(리다이렉트 재검증 포함), 2MB 스트리밍 상한 및 타임아웃 적용. |
+| **공개 웹 공고·표준 iCal URL 조회** (`fetch_announcement_url`, `existing_ics_url`) | 사용자 입력 공개 HTTP/HTTPS/`webcal://` URL | 공개 공고문 HTML 본문·표 텍스트 추출(차단/PDF 링크 시 PDF 첨부·복붙 폴백 안내) 및 표준 `.ics` 피드 공고 기간(±7일) 병합 | SSRF 내부망/사설 IP/메타데이터 대역 차단(리다이렉트 재검증 포함), 1MB(HTML)/2MB(`.ics`) 응답 크기 상한 및 타임아웃 적용. |
 | **MCP 서버 호스팅** (카카오 빌더 Git 소스 빌드 또는 Render) | 카카오 빌더(`builder.be-myagent.ai`) / Render(`https://render.com`) | Streamable HTTP MCP 서버 운영 및 `.ics` 다운로드 엔드포인트 제공 | 무료·공모전 제공 크레딧 범위 내 운영. 최종 제출 시 실제 연결된 운영 호스팅 기준으로 확정 기재. |
 
 *(※ 파트 A에서 빌더 내 `운영자 제공` LLM 모델 외 외부 모델 커넥터나 추가 API를 연동할 경우 이 표에 추가 기재)*
@@ -40,7 +40,7 @@
 |---|---|---|
 | **내장 시연 프리셋** (`presets/jobseeker_hell.json`, `presets/exam_hell.json`) | **팀 고덕팸 자체 창작** (100% 가상 시나리오) | 심사위원 원클릭 실행 검증용(취준생·대학생 편 / 수험생·입시 편 2종). A~G기업·A~H대학교 등 모두 가상 기관·일정으로 구성하여 제3자 저작권 및 개인정보 침해 소지가 없음. |
 | **내장 주요 거점 좌표 사전** (`services/map_api.py` 내 `BUILTIN_LANDMARKS`) | 공개 지리 좌표(WGS84 대표 위·경도) 기반 자체 정리 | 외부 지도 API 일시 장애 또는 오프라인 테스트 환경에서도 결정론적 폴백 계산을 보장하기 위한 서울·수도권 주요 역/기관 대표 좌표(24개). |
-| **사용자 입력 데이터** (공고문 PDF·이미지·텍스트, 기존 `.ics` 캘린더) | 실행 시점의 사용자(심사위원) 직접 입력 | 해당 요청·세션의 일정 파싱, 충돌 진단, 최적화, `.ics` 생성·다운로드 목적으로만 로컬 SQLite(`cache/sessions.sqlite3`, 72시간 TTL 자동 만료 삭제)에 일시 보관하며 외부 공유나 모델 재학습에 사용하지 않음. |
+| **사용자 입력 데이터** (공고문 PDF·이미지·텍스트·URL, 기존 `.ics` 캘린더) | 실행 시점의 사용자(심사위원) 직접 입력 | 해당 요청·세션의 일정 파싱, 충돌 진단, 최적화, `.ics` 생성·다운로드 목적으로만 로컬 SQLite(`cache/sessions.sqlite3`, 72시간 TTL 자동 만료 삭제)에 일시 보관하며 외부 공유나 모델 재학습에 사용하지 않음. |
 
 ---
 
