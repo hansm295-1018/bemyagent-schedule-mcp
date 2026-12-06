@@ -279,3 +279,71 @@ def test_invalid_tool_input_returns_structured_error_instead_of_raising() -> Non
     err_missing_title = evaluate_conflicts(events=[{"start_time": "2026-12-06T14:00:00"}])
     assert err_missing_title["ok"] is False
     assert err_missing_title["tool"] == "evaluate_conflicts"
+
+
+def test_alternative_slot_and_entry_deadline_cost_backup_extraction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LLM이 entry_deadline·cost_krw·slot_id·label·날짜를 빠뜨려도 결정론적으로 복원해 16점 Plan A를 도출해야 한다."""
+    clear_all_sessions()
+    isolated_map = MapService(api_key="", odsay_api_key="", cache=TravelCache(":memory:"))
+    monkeypatch.setattr(map_api_module, "_DEFAULT_SERVICE", isolated_map)
+
+    # 테스트 3번과 동일한 시나리오에서 LLM이 entry_deadline/cost_krw/slot_id/label을 누락한 상황 시뮬레이션
+    raw_events = [
+        {
+            "event_id": 1,  # int ID 허용 확인
+            "title": "K테크 하반기 필기시험",
+            "start_time": "2026-12-19T09:00:00",
+            "end_time": "2026-12-19T11:00:00",
+            "location": "서울특별시 성북구 안암로 145",
+            "importance_score": 5,
+            "notes": "당일 08:30 입실 마감. 신분증·수험표 필수 지참, 타 직무 중복지원 불가.",
+        },
+        {
+            "title": "M금융 1차 오프라인 면접",
+            "start_time": "2026-12-19T11:30:00",
+            "end_time": "2026-12-19T12:30:00",
+            "location": "여의도역",
+            "importance_score": 5,
+            # slot_id, label, 날짜 없이 HH:MM만 넘긴 경우 자동 상속·생성 확인
+            "alternative_slots": [{"start": "15:00", "end": "16:00"}],
+        },
+        {
+            "title": "SQLD 자격시험",
+            "start_time": "2026-12-20T10:00:00",
+            "end_time": "2026-12-20T11:30:00",
+            "location": "코엑스",
+            "importance_score": 4,
+            "cost_krw": "",  # 빈 문자열이어도 notes에서 50,000원 복원
+            "notes": "입실마감 09:40, 응시료 50,000원(취소 환불은 시험 5일 전까지), 신분증 지참",
+        },
+        {
+            "title": "개인 취업 스터디",
+            "start_time": "2026-12-19T15:30:00",
+            "end_time": "2026-12-19T17:30:00",
+            "location": "강남역",
+            "is_flexible": True,
+            "flexible_window_minutes": "180",
+            "importance_score": 2,
+        },
+    ]
+
+    parsed = [Event.model_validate(e) for e in raw_events]
+    assert parsed[0].event_id == "1"
+    assert parsed[0].entry_deadline == datetime(2026, 12, 19, 8, 30, tzinfo=KST)
+    assert len(parsed[1].alternative_slots) == 1
+    assert parsed[1].alternative_slots[0].start_time == datetime(2026, 12, 19, 15, 0, tzinfo=KST)
+    assert parsed[1].alternative_slots[0].end_time == datetime(2026, 12, 19, 16, 0, tzinfo=KST)
+    assert parsed[2].entry_deadline == datetime(2026, 12, 20, 9, 40, tzinfo=KST)
+    assert parsed[2].cost_krw == 50000
+    assert parsed[3].flexible_window_minutes == 180
+
+    rep = evaluate_conflicts(events=raw_events, default_origin="신촌역")
+    assert rep["impossible_count"] == 1
+    opt = optimize_schedule_plan(session_id=rep["session_id"])
+    assert opt["plan_a"]["total_importance_score"] == 16
+    assert len(opt["plan_a"]["selected_event_ids"]) == 4
+    lever_types = {lv["lever_type"] for lv in opt["plan_a"]["applied_levers"]}
+    assert "CHANGE_ROUND" in lever_types
+    assert "MOVE_FLEXIBLE_EVENT" in lever_types

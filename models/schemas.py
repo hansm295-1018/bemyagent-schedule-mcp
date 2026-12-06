@@ -9,7 +9,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import hashlib
 import re
 from typing import Any, Literal, Optional
@@ -204,6 +204,102 @@ def _make_deterministic_auto_event_id(title: str, start_raw: Any) -> str:
     return f"EVT_{digest}"
 
 
+def _clean_optional_int(value: Any) -> Any:
+    """LLM이 숫자 필드를 빈 문자열·'50,000원'·실수로 넘겨도 안전하게 정수로 변환."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(round(value))
+    if isinstance(value, str):
+        s = value.strip()
+        if s.lower() in _EMPTY_SENTINELS:
+            return None
+        digits = re.sub(r"[^0-9]", "", s)
+        if digits:
+            return int(digits)
+    return value
+
+
+def _extract_date_prefix(temporal_val: Any) -> Optional[str]:
+    """ISO datetime 문자열 또는 datetime/date 객체에서 YYYY-MM-DD 접두어를 추출."""
+    if isinstance(temporal_val, datetime):
+        return temporal_val.date().isoformat()
+    if isinstance(temporal_val, date):
+        return temporal_val.isoformat()
+    if isinstance(temporal_val, str):
+        cleaned = _clean_optional_temporal(temporal_val)
+        if isinstance(cleaned, str):
+            m = re.match(r"^(\d{4}-\d{2}-\d{2})", cleaned)
+            if m:
+                return m.group(1)
+    return None
+
+
+def _extract_entry_deadline_from_text(text: str, start_kst: datetime) -> Optional[datetime]:
+    """LLM이 entry_deadline 필드를 누락했더라도 notes/citation에 입실마감 시각이 명시돼 있으면 결정론적 복원."""
+    if not text:
+        return None
+    patterns = (
+        r"(?:당일\s*)?(\d{1,2}):(\d{2})\s*(?:까지)?\s*(?:지정\s*고사장\s*)?입실(?:\s*(?:마감|완료))?",
+        r"입실\s*(?:마감|완료)?\s*[:：]?\s*(\d{1,2}):(\d{2})",
+    )
+    for pat in patterns:
+        m = re.search(pat, text)
+        if not m:
+            continue
+        hh, mm = int(m.group(1)), int(m.group(2))
+        if not (0 <= hh <= 23 and 0 <= mm <= 59):
+            continue
+        candidate = start_kst.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        delta = start_kst - candidate
+        if timedelta(0) <= delta <= timedelta(hours=3):
+            return candidate
+    return None
+
+
+def _extract_cost_krw_from_text(text: str) -> Optional[int]:
+    """LLM이 cost_krw를 누락했더라도 notes/citation에 '응시료 50,000원' 등이 있으면 결정론적 복원."""
+    if not text:
+        return None
+    m = re.search(r"(?:응시료|전형료|참가비|수수료)\s*[:：]?\s*([0-9][0-9,]{2,})\s*원", text)
+    if not m:
+        return None
+    return int(m.group(1).replace(",", ""))
+
+
+class AlternativeSlotInput(BaseModel):
+    """MCP 도구 호출 시 LLM에게 대체 회차(2회차·오후반 등) 입력 필드를 안내하는 관대한 스키마."""
+
+    model_config = ConfigDict(extra="allow")
+
+    slot_id: Optional[str | int] = Field(
+        default=None,
+        description="대체 회차 ID (예: ROUND_2, 생략 시 자동 생성)",
+    )
+    label: Optional[str] = Field(
+        default=None,
+        description="회차 설명 (예: 2회차 오후반)",
+    )
+    start_time: Optional[str] = Field(
+        default=None,
+        description="대체 회차 시작 시각 ISO 8601 KST (예: 2026-12-19T15:00:00)",
+    )
+    end_time: Optional[str] = Field(
+        default=None,
+        description="대체 회차 종료 시각 ISO 8601 KST (예: 2026-12-19T16:00:00)",
+    )
+    entry_deadline: Optional[str] = Field(
+        default=None,
+        description="대체 회차 입실마감 시각 ISO 8601 KST (선택)",
+    )
+    location: Optional[str] = Field(
+        default=None,
+        description="대체 회차 장소 (원래 장소와 같으면 생략 가능)",
+    )
+
+
 class EventInput(BaseModel):
     """MCP 도구 호출 시 LLM에게 정확한 일정 입력 필드를 안내하는 관대한 입력 스키마.
 
@@ -213,7 +309,7 @@ class EventInput(BaseModel):
 
     model_config = ConfigDict(extra="allow")
 
-    event_id: Optional[str] = Field(
+    event_id: Optional[str | int] = Field(
         default=None,
         description="고유 일정 ID (예: EVT_01, 생략 시 자동 생성)",
     )
@@ -235,7 +331,7 @@ class EventInput(BaseModel):
     )
     entry_deadline: Optional[str] = Field(
         default=None,
-        description="명시된 입실마감 시각 ISO 8601 KST (선택)",
+        description="명시된 입실마감 시각 ISO 8601 KST (공고문에 '08:30 입실 마감' 등이 있으면 반드시 추출)",
     )
     location: Optional[str] = Field(
         default=None,
@@ -261,21 +357,21 @@ class EventInput(BaseModel):
         default=None,
         description="세부 유형: exam | interview | meeting | personal | deadline | checkpoint | other",
     )
-    flexible_window_minutes: Optional[int] = Field(
+    flexible_window_minutes: Optional[int | str] = Field(
         default=None,
-        description="유연 일정 전후 이동 허용 폭(분, 선택)",
+        description="유연 일정 전후 이동 허용 폭(분, 예: 2~3시간 조정 가능 -> 180)",
     )
     notes: Optional[str] = Field(
         default="",
-        description="유의사항·준비물·응시료·환불 규정 등 (선택)",
+        description="유의사항·준비물·응시료·환불 규정 등 원문 핵심 조건",
     )
     citation: Optional[str] = Field(
         default="",
         description="공고문 원문 근거 (선택)",
     )
-    alternative_slots: Optional[list[dict[str, Any]]] = Field(
+    alternative_slots: Optional[list[AlternativeSlotInput]] = Field(
         default=None,
-        description="대체 회차 목록 (선택)",
+        description="회차 변경 가능 시 대체 회차 목록 (공고문에 2회차·오후반 등이 있으면 반드시 추출)",
     )
     tbd_window_start: Optional[str] = Field(
         default=None,
@@ -285,9 +381,9 @@ class EventInput(BaseModel):
         default=None,
         description="TBD 추정 종료일 YYYY-MM-DD (선택)",
     )
-    cost_krw: Optional[int] = Field(
+    cost_krw: Optional[int | str] = Field(
         default=None,
-        description="응시료·취소 수수료 등 금액(원, 선택)",
+        description="응시료·취소 수수료 등 금액(원, 공고문에 금액이 있으면 반드시 추출)",
     )
 
 
@@ -305,6 +401,58 @@ class AlternativeSlot(BaseModel):
     end_time: datetime
     entry_deadline: Optional[datetime] = None
     location: Optional[str] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def coerce_slot_aliases_and_defaults(cls, raw: Any) -> Any:
+        """대체 회차 입력에서 slot_id·label 누락 및 별칭 키(start/end/name)를 결정론적으로 정규화."""
+        if not isinstance(raw, dict):
+            return raw
+        data = dict(raw)
+
+        def _pick(canonical: str, aliases: tuple[str, ...]) -> None:
+            cur = data.get(canonical)
+            if cur is not None and cur != "":
+                return
+            for alias in aliases:
+                val = data.get(alias)
+                if val is not None and val != "":
+                    data[canonical] = val
+                    return
+
+        _pick("slot_id", ("id", "slotId", "round_id"))
+        _pick("label", ("name", "title", "round", "description"))
+        _pick("start_time", ("start", "startTime", "start_at"))
+        _pick("end_time", ("end", "endTime", "end_at"))
+        _pick("entry_deadline", ("entryDeadline", "arrival_deadline"))
+        _pick("location", ("place", "address", "venue"))
+
+        date_hint = data.get("date")
+        if date_hint:
+            if data.get("start_time"):
+                data["start_time"] = _combine_date_and_hhmm(date_hint, data["start_time"])
+            if data.get("end_time"):
+                data["end_time"] = _combine_date_and_hhmm(date_hint, data["end_time"])
+            if data.get("entry_deadline"):
+                data["entry_deadline"] = _combine_date_and_hhmm(date_hint, data["entry_deadline"])
+
+        if data.get("slot_id") is not None:
+            data["slot_id"] = str(data["slot_id"]).strip()
+        if not str(data.get("slot_id") or "").strip():
+            seed = f"{data.get('label') or ''}|{data.get('start_time') or ''}|{data.get('end_time') or ''}"
+            data["slot_id"] = f"SLOT_{hashlib.sha1(seed.encode('utf-8')).hexdigest()[:6].upper()}"
+
+        if not str(data.get("label") or "").strip():
+            s_str = str(data.get("start_time") or "")
+            e_str = str(data.get("end_time") or "")
+            s_m = re.search(r"(\d{2}:\d{2})", s_str)
+            e_m = re.search(r"(\d{2}:\d{2})", e_str)
+            if s_m and e_m:
+                data["label"] = f"대체 회차 ({s_m.group(1)}~{e_m.group(1)})"
+            else:
+                data["label"] = "대체 회차"
+
+        return data
 
     @field_validator("start_time", "end_time", "entry_deadline", mode="before")
     @classmethod
@@ -431,8 +579,8 @@ class Event(BaseModel):
         _pick_alias("flexible_window_minutes", ("flex_window", "shift_window_minutes", "max_shift_minutes"))
         _pick_alias("cost_krw", ("cost", "fee", "fee_krw"))
 
-        # date + HH:MM 분리 입력 결합
-        date_hint = data.get("date")
+        # date + HH:MM 분리 입력 결합 (또는 start_time 날짜를 entry_deadline·alternative_slots에 자동 상속)
+        date_hint = data.get("date") or _extract_date_prefix(data.get("start_time"))
         if date_hint:
             if data.get("start_time"):
                 data["start_time"] = _combine_date_and_hhmm(date_hint, data["start_time"])
@@ -440,8 +588,30 @@ class Event(BaseModel):
                 data["end_time"] = _combine_date_and_hhmm(date_hint, data["end_time"])
             if data.get("entry_deadline"):
                 data["entry_deadline"] = _combine_date_and_hhmm(date_hint, data["entry_deadline"])
+            raw_slots = data.get("alternative_slots")
+            if isinstance(raw_slots, list):
+                normalized_slots: list[Any] = []
+                for slot in raw_slots:
+                    if isinstance(slot, BaseModel):
+                        slot = slot.model_dump()
+                    if isinstance(slot, dict):
+                        s_copy = dict(slot)
+                        if not s_copy.get("date"):
+                            s_copy["date"] = date_hint
+                        normalized_slots.append(s_copy)
+                    else:
+                        normalized_slots.append(slot)
+                data["alternative_slots"] = normalized_slots
 
-        # null 안전 보정
+        # 숫자·문자열·null 안전 보정
+        if data.get("event_id") is not None:
+            data["event_id"] = str(data["event_id"]).strip()
+        if "cost_krw" in data:
+            data["cost_krw"] = _clean_optional_int(data.get("cost_krw"))
+        if "flexible_window_minutes" in data:
+            data["flexible_window_minutes"] = _clean_optional_int(
+                data.get("flexible_window_minutes")
+            )
         if data.get("notes") is None:
             data["notes"] = ""
         if data.get("citation") is None:
@@ -538,6 +708,21 @@ class Event(BaseModel):
         # DEADLINE/CHECKPOINT이면서 location이 없으면 온라인으로 처리
         if self.category in ("DEADLINE", "CHECKPOINT") and not self.location:
             self.is_online = True
+        # LLM이 entry_deadline·cost_krw 필드를 누락해도 notes/citation에 명시돼 있으면 결정론적 백업 복원
+        combined_text = f"{self.citation} {self.notes}".strip()
+        if (
+            self.entry_deadline is None
+            and self.start_time is not None
+            and not self.is_tbd
+            and self.category == "FIXED_EVENT"
+        ):
+            inferred_entry = _extract_entry_deadline_from_text(combined_text, self.start_time)
+            if inferred_entry is not None:
+                self.entry_deadline = inferred_entry
+        if self.cost_krw is None and combined_text:
+            inferred_cost = _extract_cost_krw_from_text(combined_text)
+            if inferred_cost is not None:
+                self.cost_krw = inferred_cost
         return self
 
 
