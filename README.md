@@ -17,13 +17,14 @@ bemyagent-schedule-mcp/
 ├── services/
 │   ├── session_store.py        # [공통] Turn 1 ↔ Turn 2 세션 저장소 (+ stateless 지원)
 │   ├── map_api.py              # [파트 B - F2] 카카오 로컬/모빌리티 + ODsay 대중교통 + 캐싱/Fallback
+│   ├── basecamp_advisor.py     # [파트 B - 확장] 확정/후보 일정 좌표 기반 최적 출발 거점 지역 Top 3 추천
 │   ├── buffer_calc.py          # [파트 B - F2] 이탈/입실 버퍼, 권장 출발시각, Slack, 택시 대안
 │   ├── conflict_engine.py      # [파트 B - F3] 3단계 충돌(불가/위험/가능), 주간 과밀, TBD 중첩
-│   ├── planner_engine.py       # [파트 B - F4] 중요도(1~5점) 최대화 Plan A/B, 4대 레버, What-If 제약
+│   ├── planner_engine.py       # [파트 B - F4] 중요도(1~5점) 최대화 Plan A/B, 4대 레버, What-If·Diff 비교
 │   ├── tbd_simulator.py        # [파트 B - 확장1] 미확정(TBD) 날짜·오전/오후 스트레스 시뮬레이션
-│   ├── dday_briefing.py        # [파트 B - 확장2] D-Day 타임라인·비용/환불/준비물 감사·카톡 요약
-│   ├── url_fetcher.py          # [파트 B - 확장3] SSRF 방어 기반 공개 공고 URL 본문·표 추출
-│   └── ics_builder.py          # [파트 B - F5] 표준 .ics(KST/VALARM) & 구글 캘린더 링크 생성
+│   ├── dday_briefing.py        # [파트 B - 확장2] D-Day 타임라인·비용/환불/준비물 감사·연락 초안·카톡 요약
+│   ├── url_fetcher.py          # [파트 B - 확장3] SSRF 방어 기반 공개 공고 URL·iCal(.ics) 피드 추출
+│   └── ics_builder.py          # [파트 B - F5] 표준 .ics(KST/VALARM/D-1 22:00/포기 환불 보존) & 구글 링크
 ├── presets/
 │   ├── jobseeker_hell.json     # [파트 A/B - F6] 취준생·대학생 편 원클릭 시연 데이터
 │   └── exam_hell.json          # [파트 A/B - F6] 수험생·입시 편 원클릭 시연 데이터
@@ -38,7 +39,7 @@ bemyagent-schedule-mcp/
 
 | 파트 | 담당 영역 | 주요 작업 파일 |
 |---|---|---|
-| **파트 A** | 시스템 프롬프트, 카카오 빌더 연동·배포, F6 프리셋 원문, 기획서·영상 | `main.py`, `presets/december_hell.json`, `prompts/system_prompt.md` |
+| **파트 A** | 시스템 프롬프트, 카카오 빌더 연동·배포, F6 프리셋 원문, 기획서·영상 | `main.py`, `presets/jobseeker_hell.json`, `presets/exam_hell.json`, `prompts/system_prompt.md` |
 | **파트 B** | 지도 API 연동, 버퍼/충돌/최적화 알고리즘, `.ics` 빌더, 재현성 테스트 | `services/map_api.py`, `buffer_calc.py`, `conflict_engine.py`, `planner_engine.py`, `ics_builder.py`, `tests/` |
 
 > **협업 규칙**: `models/schemas.py`와 `config.py`는 두 파트의 인터페이스 계약입니다. 필드명/타입을 바꿀 때는 반드시 팀원과 먼저 합의 후 PR/커밋하세요.

@@ -296,3 +296,87 @@ def fetch_announcement_page(
         truncated=truncated,
         fallback_guide="",
     )
+
+
+MAX_ICS_FEED_BYTES = 2_000_000  # 2MB 상한 (대형 캘린더 피드 메모리 폭증 방지)
+
+
+def fetch_ics_url(
+    url: str,
+    *,
+    http_client: Optional[httpx.Client] = None,
+    resolve_dns: bool = True,
+) -> str:
+    """구글·애플·학사일정 표준 iCal(.ics / webcal://) URL을 SSRF 방어 + 2MB 상한으로 안전하게 다운로드."""
+    cleaned_url = url.strip()
+    if cleaned_url.lower().startswith("webcal://"):
+        cleaned_url = "https://" + cleaned_url[len("webcal://") :]
+
+    is_valid, reason = validate_public_http_url(cleaned_url, resolve_dns=resolve_dns)
+    if not is_valid:
+        raise ValueError(f"안전하지 않은 캘린더 URL입니다: {reason}")
+
+    headers = {
+        "User-Agent": "BeMyAgent-Schedule-MCP/1.0 (+https://arena.aifactory.space/bemyagent)",
+        "Accept": "text/calendar, text/plain;q=0.9, */*;q=0.5",
+    }
+
+    try:
+        if http_client is not None:
+            resp = http_client.get(
+                cleaned_url,
+                headers=headers,
+                follow_redirects=True,
+                timeout=FETCH_TIMEOUT_SECONDS,
+            )
+            raw_bytes = resp.content[: MAX_ICS_FEED_BYTES + 1]
+            final_url = str(resp.url)
+            status_code = resp.status_code
+            encoding = resp.encoding or "utf-8"
+        else:
+            with httpx.Client(timeout=FETCH_TIMEOUT_SECONDS, follow_redirects=True) as client:
+                with client.stream("GET", cleaned_url, headers=headers) as resp:
+                    status_code = resp.status_code
+                    final_url = str(resp.url)
+                    encoding = resp.encoding or "utf-8"
+                    chunks: list[bytes] = []
+                    total = 0
+                    for chunk in resp.iter_bytes():
+                        if not chunk:
+                            continue
+                        remaining = (MAX_ICS_FEED_BYTES + 1) - total
+                        if remaining <= 0:
+                            break
+                        chunks.append(chunk[:remaining])
+                        total += len(chunks[-1])
+                    raw_bytes = b"".join(chunks)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(
+            f"캘린더(.ics) URL을 가져오지 못했습니다({type(exc).__name__}). "
+            "캘린더에서 .ics 파일을 내보내 텍스트로 붙여넣어 주세요."
+        ) from exc
+
+    if final_url != cleaned_url:
+        redir_ok, redir_reason = validate_public_http_url(final_url, resolve_dns=resolve_dns)
+        if not redir_ok:
+            raise ValueError(f"캘린더 URL 리다이렉트 차단: {redir_reason}")
+
+    if status_code != 200:
+        raise ValueError(
+            f"캘린더 URL이 HTTP {status_code}를 반환했습니다. "
+            "공개/비공개 iCal 주소를 확인하거나 .ics 텍스트를 직접 붙여넣어 주세요."
+        )
+
+    if len(raw_bytes) > MAX_ICS_FEED_BYTES:
+        raise ValueError(
+            "캘린더(.ics) 파일 크기가 2MB 상한을 초과했습니다. "
+            "해당 기간 일정만 내보낸 .ics 텍스트를 붙여넣어 주세요."
+        )
+
+    decoded = raw_bytes.decode(encoding, errors="replace").strip()
+    if "BEGIN:VCALENDAR" not in decoded:
+        raise ValueError(
+            "가져온 URL 응답이 표준 iCalendar(.ics) 형식이 아닙니다. "
+            "구글/애플 캘린더 설정의 'iCal 형식 주소(.ics)'를 입력해 주세요."
+        )
+    return decoded

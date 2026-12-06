@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import re
 from pathlib import Path
@@ -26,14 +27,19 @@ from starlette.routing import Route
 
 from config import get_settings
 from models.schemas import ConflictReport, Event, EventInput, PlanOption, PresetScenario
+from services.basecamp_advisor import recommend_basecamp_areas
 from services.buffer_calc import evaluate_travel_legs
 from services.conflict_engine import diagnose_conflicts
 from services.dday_briefing import build_dday_briefing
-from services.ics_builder import build_ics_output, parse_ics_text
+from services.ics_builder import (
+    build_ics_output,
+    filter_calendar_events_by_window,
+    parse_ics_text,
+)
 from services.planner_engine import optimize_schedule
 from services.session_store import get_session, upsert_session
 from services.tbd_simulator import simulate_tbd_event_impact
-from services.url_fetcher import fetch_announcement_page
+from services.url_fetcher import fetch_announcement_page, fetch_ics_url
 
 PRESETS_DIR = Path(__file__).resolve().parent / "presets"
 PRESET_ALIASES: dict[str, str] = {
@@ -49,7 +55,7 @@ mcp = MCPServer(
 # 내부 헬퍼 (경량 응답 직렬화 + 세션 복원)
 # =============================================================================
 def _merge_events_dedup(base: list[Event], extra: list[Event]) -> list[Event]:
-    """기존 일정과 추가 파싱된 .ics 일정을 event_id 중복 없이 결정론적으로 병합."""
+    """기존 일정과 추가 파싱된 일정을 event_id 중복 없이 결정론적으로 병합(동일 ID는 기존 유지)."""
     merged = list(base)
     seen = {ev.event_id for ev in merged}
     for ev in extra:
@@ -57,6 +63,29 @@ def _merge_events_dedup(base: list[Event], extra: list[Event]) -> list[Event]:
             merged.append(ev)
             seen.add(ev.event_id)
     return merged
+
+
+def _merge_events_append(existing_events: list[Event], added_events: list[Event]) -> list[Event]:
+    """merge_mode='append' 시 기존 일정을 유지하면서 새 일정을 덧붙이고, 동일 event_id는 최신 값으로 갱신."""
+    by_id: dict[str, Event] = {ev.event_id: ev for ev in existing_events}
+    order: list[str] = [ev.event_id for ev in existing_events]
+    for ev in added_events:
+        if ev.event_id not in by_id:
+            order.append(ev.event_id)
+        by_id[ev.event_id] = ev
+    return [by_id[eid] for eid in order]
+
+
+@dataclass(frozen=True)
+class _ResolvedContext:
+    session_id: str
+    events: list[Event]
+    default_origin: str
+    origin_confirmed: bool
+    previous_plan_a: Optional[PlanOption] = None
+    calendar_imported_count: int = 0
+    calendar_filtered_out_count: int = 0
+    appended_event_ids: tuple[str, ...] = ()
 
 
 def _parse_event_inputs(
@@ -153,27 +182,121 @@ def _tool_error_payload(tool_name: str, exc: Exception) -> dict[str, Any]:
     }
 
 
+def _build_plan_diff(
+    prev_plan: PlanOption,
+    new_plan: PlanOption,
+    all_events: list[Event],
+) -> tuple[dict[str, Any], str]:
+    """기존 확정 Plan A 대비 새 Plan A의 변경점(추가·신규 포기·시간 이동·점수/경고/택시비 변화)을 O(N) 산출."""
+    title_by_id: dict[str, str] = {ev.event_id: ev.title for ev in all_events}
+    for ev in [*prev_plan.scheduled_events, *new_plan.scheduled_events]:
+        title_by_id.setdefault(ev.event_id, ev.title)
+
+    prev_sel = set(prev_plan.selected_event_ids)
+    new_sel = set(new_plan.selected_event_ids)
+    added_ids = sorted(new_sel - prev_sel)
+    newly_dropped_ids = sorted(prev_sel - new_sel)
+
+    prev_ev_map = {e.event_id: e for e in prev_plan.scheduled_events}
+    new_ev_map = {e.event_id: e for e in new_plan.scheduled_events}
+    shifted: list[dict[str, str]] = []
+    for eid in sorted(prev_sel & new_sel):
+        pe = prev_ev_map.get(eid)
+        ne = new_ev_map.get(eid)
+        if pe and ne and pe.start_time != ne.start_time and pe.start_time and ne.start_time:
+            shifted.append(
+                {
+                    "event_id": eid,
+                    "title": ne.title,
+                    "from": pe.start_time.strftime("%m/%d %H:%M"),
+                    "to": ne.start_time.strftime("%m/%d %H:%M"),
+                }
+            )
+
+    prev_taxi = sum(lv.extra_cost_krw or 0 for lv in prev_plan.applied_levers)
+    new_taxi = sum(lv.extra_cost_krw or 0 for lv in new_plan.applied_levers)
+    score_delta = new_plan.total_importance_score - prev_plan.total_importance_score
+    warning_delta = new_plan.remaining_warning_count - prev_plan.remaining_warning_count
+    taxi_delta = new_taxi - prev_taxi
+
+    changed = bool(
+        added_ids or newly_dropped_ids or shifted or score_delta or warning_delta or taxi_delta
+    )
+    diff_dict: dict[str, Any] = {
+        "changed": changed,
+        "added_event_ids": added_ids,
+        "newly_dropped_event_ids": newly_dropped_ids,
+        "shifted_events": shifted,
+        "score_delta": score_delta,
+        "warning_delta": warning_delta,
+        "taxi_cost_delta_krw": taxi_delta,
+    }
+
+    lines = ["", "### 기존 Plan A 대비 변경점 (Diff)"]
+    if not changed:
+        lines.append("- 기존 Plan A와 변동 사항이 없습니다.")
+    else:
+        if added_ids:
+            names = ", ".join(title_by_id.get(i, i) for i in added_ids)
+            lines.append(f"- **신규 반영**: {names}")
+        if newly_dropped_ids:
+            names = ", ".join(title_by_id.get(i, i) for i in newly_dropped_ids)
+            lines.append(f"- **기존 대비 밀림/포기**: {names}")
+        for sh in shifted:
+            lines.append(f"- **시간 변경**: {sh['title']} ({sh['from']} → {sh['to']})")
+        lines.append(
+            f"- **지표 변화**: 중요도 {score_delta:+d}점 / 잔여 경고 {warning_delta:+d}건 / "
+            f"택시 추가비용 {taxi_delta:+,d}원"
+        )
+    return diff_dict, "\n".join(lines)
+
+
 def _resolve_events_and_origin(
     *,
     events: Optional[list[EventInput] | list[dict[str, Any]] | str],
     default_origin: Optional[str],
     session_id: Optional[str],
     existing_ics_text: Optional[str] = None,
-) -> tuple[str, list[Event], str, bool]:
-    """session_id, 직접 전달된 events, 기존 캘린더(.ics) 텍스트에서 Event 목록·출발지·확정여부를 복원."""
+    existing_ics_url: Optional[str] = None,
+    merge_mode: Literal["replace", "append"] = "replace",
+) -> _ResolvedContext:
+    """session_id, events(replace/append), .ics 텍스트·URL(기간 자동 필터)에서 상태를 복원."""
     parsed_events = _parse_event_inputs(events)
 
-    ics_events: list[Event] = []
+    raw_ics_events: list[Event] = []
     if existing_ics_text and existing_ics_text.strip():
-        ics_events = parse_ics_text(existing_ics_text)
+        raw_ics_events.extend(parse_ics_text(existing_ics_text))
+    if existing_ics_url and existing_ics_url.strip():
+        fetched_ics = fetch_ics_url(existing_ics_url)
+        raw_ics_events = _merge_events_dedup(raw_ics_events, parse_ics_text(fetched_ics))
 
     explicit_origin = default_origin.strip() if (default_origin and default_origin.strip()) else None
 
     if session_id:
         existing = get_session(session_id)
         if existing is not None:
-            base_events = parsed_events if parsed_events is not None else existing.events
-            resolved_events = _merge_events_dedup(base_events, ics_events)
+            prev_plan_a = (
+                existing.optimization_result.plan_a
+                if existing.optimization_result is not None
+                else None
+            )
+            appended_ids: tuple[str, ...] = ()
+            if parsed_events is not None:
+                if merge_mode == "append":
+                    existing_ids = {ev.event_id for ev in existing.events}
+                    appended_ids = tuple(
+                        ev.event_id for ev in parsed_events if ev.event_id not in existing_ids
+                    )
+                    base_events = _merge_events_append(existing.events, parsed_events)
+                else:
+                    base_events = parsed_events
+            else:
+                base_events = existing.events
+
+            filtered_ics, filtered_out = filter_calendar_events_by_window(
+                raw_ics_events, base_events
+            )
+            resolved_events = _merge_events_dedup(base_events, filtered_ics)
             resolved_origin = explicit_origin or existing.default_origin
             origin_confirmed = True if explicit_origin is not None else existing.origin_confirmed
             state = upsert_session(
@@ -182,12 +305,23 @@ def _resolve_events_and_origin(
                 origin_confirmed=origin_confirmed,
                 events=resolved_events,
             )
-            return state.session_id, state.events, state.default_origin, state.origin_confirmed
+            return _ResolvedContext(
+                session_id=state.session_id,
+                events=state.events,
+                default_origin=state.default_origin,
+                origin_confirmed=state.origin_confirmed,
+                previous_plan_a=prev_plan_a,
+                calendar_imported_count=len(filtered_ics),
+                calendar_filtered_out_count=filtered_out,
+                appended_event_ids=appended_ids,
+            )
 
-    combined = _merge_events_dedup(parsed_events or [], ics_events)
+    base_new = parsed_events or []
+    filtered_ics, filtered_out = filter_calendar_events_by_window(raw_ics_events, base_new)
+    combined = _merge_events_dedup(base_new, filtered_ics)
     if not combined:
         raise ValueError(
-            "유효한 events 목록, existing_ics_text, 또는 기존 session_id가 필요합니다. "
+            "유효한 events 목록, existing_ics_text/existing_ics_url, 또는 기존 session_id가 필요합니다. "
             "데모 실행은 load_preset_scenario를 먼저 호출하세요."
         )
 
@@ -198,7 +332,15 @@ def _resolve_events_and_origin(
         origin_confirmed=origin_confirmed,
         events=combined,
     )
-    return state.session_id, state.events, state.default_origin, state.origin_confirmed
+    return _ResolvedContext(
+        session_id=state.session_id,
+        events=state.events,
+        default_origin=state.default_origin,
+        origin_confirmed=state.origin_confirmed,
+        previous_plan_a=None,
+        calendar_imported_count=len(filtered_ics),
+        calendar_filtered_out_count=filtered_out,
+    )
 
 
 def _compact_conflict_report(report: ConflictReport) -> dict[str, Any]:
@@ -309,7 +451,7 @@ def load_preset_scenario(
 
 
 # =============================================================================
-# Tool 2: [F2+F3 통합] 이동시간·버퍼 계산 + 3단계 충돌·과밀·TBD 진단
+# Tool 2: [F2+F3 통합] 이동시간·버퍼 계산 + 3단계 충돌·과밀·TBD 진단 (+ .ics URL · 증분 추가 · 거점 추천)
 # =============================================================================
 @mcp.tool()
 def evaluate_conflicts(
@@ -317,34 +459,72 @@ def evaluate_conflicts(
     default_origin: Optional[str] = None,
     session_id: Optional[str] = None,
     existing_ics_text: Optional[str] = None,
+    existing_ics_url: Optional[str] = None,
+    merge_mode: Literal["replace", "append"] = "replace",
+    recommend_basecamp: bool = False,
 ) -> dict[str, Any]:
-    """[F2+F3 통합] 일정 목록과 선택적 .ics 캘린더의 이동시간·버퍼(Slack)·3단계 충돌·과밀·TBD를 진단합니다.
+    """[F2+F3 통합] 일정 목록과 기존 .ics 캘린더(텍스트·iCal URL)의 이동시간·버퍼·3단계 충돌을 진단합니다.
 
-    events 각 항목에는 title, start_time(ISO KST), end_time, location, is_flexible, importance_score를 넣으면 되며 event_id와 category는 생략 가능합니다.
+    - 기존 세션에 새 일정만 덧붙여 추가 가능 여부를 확인할 때는 `merge_mode="append"`를 사용하세요.
+    - 여러 날 오프라인 일정의 최적 출발 거점 지역(역) Top 3 추천이 필요하면 `recommend_basecamp=True`를 전달하세요.
     """
     try:
-        sid, resolved_events, resolved_origin, origin_confirmed = _resolve_events_and_origin(
+        ctx = _resolve_events_and_origin(
             events=events,
             default_origin=default_origin,
             session_id=session_id,
             existing_ics_text=existing_ics_text,
+            existing_ics_url=existing_ics_url,
+            merge_mode=merge_mode,
         )
-        legs = evaluate_travel_legs(resolved_events, default_origin=resolved_origin)
+        legs = evaluate_travel_legs(ctx.events, default_origin=ctx.default_origin)
         report = diagnose_conflicts(
-            session_id=sid,
-            events=resolved_events,
+            session_id=ctx.session_id,
+            events=ctx.events,
             travel_legs=legs,
-            default_origin=resolved_origin,
-            origin_confirmed=origin_confirmed,
+            default_origin=ctx.default_origin,
+            origin_confirmed=ctx.origin_confirmed,
         )
-        upsert_session(session_id=sid, travel_legs=legs, conflict_report=report)
-        return _compact_conflict_report(report)
+        upsert_session(session_id=ctx.session_id, travel_legs=legs, conflict_report=report)
+        payload = _compact_conflict_report(report)
+
+        notes_md: list[str] = []
+        if ctx.calendar_imported_count > 0 or ctx.calendar_filtered_out_count > 0:
+            payload["calendar_import"] = {
+                "imported_count": ctx.calendar_imported_count,
+                "filtered_out_count": ctx.calendar_filtered_out_count,
+            }
+            notes_md.append(
+                f"- 기존 캘린더(.ics) 병합: 공고 기간(±7일) 내 **{ctx.calendar_imported_count}건** 반영"
+                + (
+                    f" *(기간 외 {ctx.calendar_filtered_out_count}건 자동 제외)*"
+                    if ctx.calendar_filtered_out_count > 0
+                    else ""
+                )
+            )
+        if merge_mode == "append" and ctx.appended_event_ids:
+            payload["appended_event_ids"] = list(ctx.appended_event_ids)
+            notes_md.append(
+                f"- 기존 세션 일정에 신규 **{len(ctx.appended_event_ids)}건** 추가 후 재진단 완료"
+            )
+        if recommend_basecamp:
+            basecamp = recommend_basecamp_areas(ctx.events, current_origin=ctx.default_origin)
+            payload["basecamp_recommendation"] = {
+                "available": basecamp["available"],
+                "top_hubs": basecamp["top_hubs"],
+            }
+            if basecamp["markdown"]:
+                notes_md.append(str(basecamp["markdown"]))
+
+        if notes_md:
+            payload["markdown_summary"] = payload["markdown_summary"] + "\n\n" + "\n".join(notes_md)
+        return payload
     except (ValidationError, ValueError) as exc:
         return _tool_error_payload("evaluate_conflicts", exc)
 
 
 # =============================================================================
-# Tool 3: [F4/확장 3] 사용자 중요도(1~5점) 기반 Plan A/B 조합 최적화 및 What-If
+# Tool 3: [F4/확장 3] 사용자 중요도(1~5점) 기반 Plan A/B 조합 최적화, What-If, 증분 Diff & 거점 추천
 # =============================================================================
 @mcp.tool()
 def optimize_schedule_plan(
@@ -354,43 +534,80 @@ def optimize_schedule_plan(
     default_origin: Optional[str] = None,
     flexible_overrides: Optional[dict[str, bool]] = None,
     max_taxi_budget_krw: Optional[int] = None,
+    merge_mode: Literal["replace", "append"] = "replace",
+    recommend_basecamp: bool = False,
 ) -> dict[str, Any]:
     """[F4/확장 3] 중요도(1~5점)와 What-If 조건(출발지, 고정/유연, 택시 예산 상한)을 반영해 Plan A/B를 도출합니다.
 
-    events 내부에 importance_score가 이미 있거나 기본 점수를 쓸 경우 importance_scores는 생략할 수 있으며, 키로 event_id 또는 일정명(title) 모두 허용합니다.
+    - 기존 세션에 새 일정만 덧붙여 변경점(Diff)을 비교할 때는 `merge_mode="append"`를 사용하세요.
+    - 확정 일정 기준 최적 출발 거점 지역(역) Top 3 추천이 필요하면 `recommend_basecamp=True`를 전달하세요.
     """
     try:
-        sid, resolved_events, resolved_origin, _origin_confirmed = _resolve_events_and_origin(
+        ctx = _resolve_events_and_origin(
             events=events,
             default_origin=default_origin,
             session_id=session_id,
+            merge_mode=merge_mode,
         )
-        normalized_scores = _build_importance_scores(importance_scores, resolved_events)
-        normalized_flex = _build_flexible_overrides(flexible_overrides, resolved_events)
+        normalized_scores = _build_importance_scores(importance_scores, ctx.events)
+        normalized_flex = _build_flexible_overrides(flexible_overrides, ctx.events)
 
         result = optimize_schedule(
-            session_id=sid,
-            events=resolved_events,
+            session_id=ctx.session_id,
+            events=ctx.events,
             importance_scores=normalized_scores,
-            default_origin=resolved_origin,
+            default_origin=ctx.default_origin,
             flexible_overrides=normalized_flex,
             max_taxi_budget_krw=max_taxi_budget_krw,
         )
-        upsert_session(session_id=sid, optimization_result=result)
-        return {
+        # 이후 merge_mode="append" / What-If 재호출 시 사용자가 입력한 중요도가 유지되도록 세션 이벤트에도 반영
+        persisted_events = [
+            ev.model_copy(update={"importance_score": normalized_scores[ev.event_id]})
+            if ev.event_id in normalized_scores
+            else ev
+            for ev in ctx.events
+        ]
+        upsert_session(
+            session_id=ctx.session_id,
+            events=persisted_events,
+            optimization_result=result,
+        )
+
+        md = result.markdown_summary
+        payload: dict[str, Any] = {
             "session_id": result.session_id,
             "is_tie": result.is_tie,
             "comparison_summary": result.comparison_summary,
             "plan_a": _compact_plan_option(result.plan_a),
             "plan_b": _compact_plan_option(result.plan_b) if result.plan_b is not None else None,
-            "markdown_summary": result.markdown_summary,
+            "markdown_summary": md,
         }
+
+        if ctx.previous_plan_a is not None:
+            diff_dict, diff_md = _build_plan_diff(ctx.previous_plan_a, result.plan_a, ctx.events)
+            payload["plan_diff"] = diff_dict
+            md = md + "\n" + diff_md
+
+        if recommend_basecamp:
+            basecamp = recommend_basecamp_areas(
+                result.plan_a.scheduled_events,
+                current_origin=ctx.default_origin,
+            )
+            payload["basecamp_recommendation"] = {
+                "available": basecamp["available"],
+                "top_hubs": basecamp["top_hubs"],
+            }
+            if basecamp["markdown"]:
+                md = md + "\n\n" + str(basecamp["markdown"])
+
+        payload["markdown_summary"] = md
+        return payload
     except (ValidationError, ValueError) as exc:
         return _tool_error_payload("optimize_schedule_plan", exc)
 
 
 # =============================================================================
-# Tool 4: [F5] 확정 일정 표준 .ics + 구글 캘린더 링크 (응답 잘림 방지 경량화)
+# Tool 4: [F5] 확정 일정 표준 .ics + 구글 캘린더 링크 (포기 일정 환불 마감 보존 + D-1 22:00 점검 포함)
 # =============================================================================
 @mcp.tool()
 def generate_ics_output(
@@ -403,9 +620,8 @@ def generate_ics_output(
 ) -> dict[str, Any]:
     """[F5] 확정된 Plan으로 표준 .ics와 구글 캘린더 원클릭 등록 링크를 생성합니다.
 
-    응답 길이 잘림을 방지하기 위해 기본값은 `include_briefing=False`, `include_raw_ics=False`입니다.
-    D-Day 타임라인·비용·환불·카톡 요약이 필요하면 `generate_dday_briefing`을 호출하고,
-    `.ics` 원문 코드가 필요하면 `include_raw_ics=True`를 전달하세요.
+    포기 일정에 응시료·환불 규정이 있으면 본 시험은 제외하고 `[환불 마감]` 알람만 자동 보존하며,
+    오프라인 일정 전날 밤(22:00 KST) 기상·준비물 점검 알람이 `.ics`에 자동 포함됩니다.
     """
     try:
         slug = _plan_slug(plan_choice)
@@ -440,6 +656,7 @@ def generate_ics_output(
                 plan_label=plan_choice,
                 events=target_events,
                 travel_legs=updated_legs,
+                dropped_events=dropped,
                 embed_ics_in_markdown=False,
                 download_url=download_url,
             )
@@ -525,19 +742,19 @@ def simulate_tbd_impact(
 ) -> dict[str, Any]:
     """[확장 1] 미확정(TBD) 일정이 추정 기간의 각 날짜·오전/오후에 배정될 때의 충돌·손실·안전 시간대를 시뮬레이션합니다."""
     try:
-        sid, resolved_events, resolved_origin, _origin_confirmed = _resolve_events_and_origin(
+        ctx = _resolve_events_and_origin(
             events=events,
             default_origin=default_origin,
             session_id=session_id,
         )
-        normalized_scores = _build_importance_scores(importance_scores, resolved_events)
+        normalized_scores = _build_importance_scores(importance_scores, ctx.events)
 
         report = simulate_tbd_event_impact(
-            session_id=sid,
-            events=resolved_events,
+            session_id=ctx.session_id,
+            events=ctx.events,
             tbd_event_id=tbd_event_id,
             importance_scores=normalized_scores,
-            default_origin=resolved_origin,
+            default_origin=ctx.default_origin,
             assumed_location=assumed_location,
             assumed_duration_minutes=assumed_duration_minutes,
             max_taxi_budget_krw=max_taxi_budget_krw,
