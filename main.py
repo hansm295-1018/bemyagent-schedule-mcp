@@ -1,4 +1,4 @@
-"""[Part A/공통] MCPServer(Streamable HTTP) 진입점, 7개 MCP Tool 및 .ics 다운로드 엔드포인트.
+"""[Part A/공통] MCPServer(Streamable HTTP) 진입점, 6개 MCP Tool 및 .ics 다운로드 엔드포인트.
 
 카카오 빌더(`builder.be-myagent.ai`) 연동 및 고속 응답 최적화 규격:
 - 전송 프로토콜: Streamable HTTP (`/mcp`)
@@ -39,7 +39,7 @@ from services.ics_builder import (
 from services.planner_engine import optimize_schedule
 from services.session_store import get_session, upsert_session
 from services.tbd_simulator import simulate_tbd_event_impact
-from services.url_fetcher import fetch_announcement_page, fetch_ics_url
+from services.url_fetcher import fetch_ics_url
 
 PRESETS_DIR = Path(__file__).resolve().parent / "presets"
 PRESET_ALIASES: dict[str, str] = {
@@ -857,31 +857,6 @@ def generate_dday_briefing(
         }
     except (ValidationError, ValueError) as exc:
         return _tool_error_payload("generate_dday_briefing", exc)
-
-
-# =============================================================================
-# Tool 7: [확장 3] 공개 공고문 URL(HTML·PDF) 본문·표·선택 페이지 안전 추출 (SSRF 차단)
-# =============================================================================
-@mcp.tool()
-def fetch_announcement_url(
-    url: str,
-    target_keyword: Optional[str] = None,
-    page_range: Optional[str] = None,
-    max_chars: int = 4200,
-) -> dict[str, Any]:
-    """[확장 3] 공개 공고 HTML 또는 PDF URL에서 일정 추출용 핵심 본문·표를 안전하게 가져옵니다.
-
-    - 대용량 모집요강 PDF URL은 목차·북마크·일정 밀도 채점으로 핵심 3~4페이지만 `[p.N]` 번호와 함께 발췌합니다.
-    - 특정 전형·학과만 보려면 `target_keyword`(예: "논술", "컴퓨터공학")를, 특정 쪽만 보려면 `page_range`(예: "14-16")를 전달하세요.
-    """
-    safe_limit = max(500, min(4800, int(max_chars)))
-    result = fetch_announcement_page(
-        url,
-        target_keyword=target_keyword,
-        page_range=page_range,
-        max_chars=safe_limit,
-    )
-    return result.model_dump(mode="json")
 
 
 # =============================================================================
