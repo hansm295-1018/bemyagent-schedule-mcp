@@ -26,6 +26,7 @@ import icalendar
 
 from config import CHECKPOINT_DAYS_BEFORE, DEFAULT_DEPARTURE_ALARM_MINUTES, KST
 from models.schemas import Event, GoogleCalendarLink, IcsOutput, TravelLegEvaluation
+from services.dday_briefing import extract_checklist_items, extract_days_before_deadlines
 
 ICS_PRODID = "-//Be My Agent//Schedule MCP//KO"
 ICS_UID_DOMAIN = "bemyagent-schedule.local"
@@ -33,6 +34,9 @@ DEFAULT_EMPTY_DTSTAMP_UTC = datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)
 DEFAULT_POINT_EVENT_DURATION_MINUTES = 30
 GOOGLE_CALENDAR_BASE_URL = "https://calendar.google.com/calendar/render"
 MAX_GOOGLE_DETAILS_LEN = 80  # 한글 1자=9바이트 퍼센트 인코딩 시 URL 폭증·LLM 토큰 절감
+DEFAULT_CALENDAR_WINDOW_MARGIN_DAYS = 7  # 공고 일정 전후 ±7일 기존 캘린더 일정만 병합
+MAX_IMPORTED_CALENDAR_EVENTS = 50  # 기준 일정 없을 때 대형 피드 상한
+WAKE_UP_LEAD_MINUTES = 60  # 권장 기상 시각 = 첫 출발 시각 - 60분
 
 
 def _ensure_kst(dt: datetime) -> datetime:
@@ -203,6 +207,113 @@ def build_checkpoint_entries(
         )
 
     return checkpoints
+
+
+def build_night_before_entries(
+    main_entries: Sequence[CalendarEntry],
+) -> list[CalendarEntry]:
+    """오프라인 일정이 있는 날마다 전날 밤(D-1 22:00 KST) 기상 시각·준비물 최종 점검 VEVENT 1건씩 생성 (O(N))."""
+    by_day: dict[date, list[CalendarEntry]] = {}
+    for entry in main_entries:
+        if entry.is_checkpoint or entry.is_deadline or entry.recommended_departure_at is None:
+            continue
+        by_day.setdefault(entry.start_time.date(), []).append(entry)
+
+    night_entries: list[CalendarEntry] = []
+    for day in sorted(by_day.keys()):
+        day_items = sorted(
+            by_day[day],
+            key=lambda e: (e.recommended_departure_at or e.start_time, e.entry_id),
+        )
+        first_entry = day_items[0]
+        earliest_dep = first_entry.recommended_departure_at
+        assert earliest_dep is not None
+        wake_dt = earliest_dep - timedelta(minutes=WAKE_UP_LEAD_MINUTES)
+        if wake_dt.date() < day:
+            wake_dt = datetime.combine(day, time(0, 0), tzinfo=KST)
+        dep_hhmm = earliest_dep.strftime("%H:%M")
+        wake_hhmm = wake_dt.strftime("%H:%M")
+
+        checklist: list[str] = []
+        for item in day_items:
+            for chk in extract_checklist_items(f"{item.title} {item.description}"):
+                if chk not in checklist:
+                    checklist.append(chk)
+
+        check_start = datetime.combine(day - timedelta(days=1), time(22, 0), tzinfo=KST)
+        check_end = datetime.combine(day - timedelta(days=1), time(22, 20), tzinfo=KST)
+        desc_lines = [
+            f"내일({day.strftime('%m/%d')}) 첫 일정: {first_entry.title}",
+            f"권장 출발: {dep_hhmm} KST / 권장 기상 알람: {wake_hhmm} KST (출발 {WAKE_UP_LEAD_MINUTES}분 전)",
+        ]
+        if checklist:
+            desc_lines.append(f"필수 준비물 점검: {', '.join(checklist)}")
+
+        night_entries.append(
+            CalendarEntry(
+                entry_id=f"NIGHT_CHECK_{day.strftime('%Y%m%d')}",
+                title=f"[전날 점검] {day.strftime('%m/%d')} 첫 출발 {dep_hhmm} · 기상 {wake_hhmm}",
+                start_time=check_start,
+                end_time=check_end,
+                location=first_entry.location,
+                description="\n".join(desc_lines),
+                is_checkpoint=True,
+                is_deadline=False,
+                create_checkpoints=False,
+            )
+        )
+
+    return night_entries
+
+
+def build_refund_checkpoint_entries(
+    dropped_events: Sequence[Event],
+) -> list[CalendarEntry]:
+    """포기된 일정 중 응시료·환불 규정이 있으면 본 시험은 제외하고 [환불 마감] 알람만 자동 보존 (O(N))."""
+    refund_entries: list[CalendarEntry] = []
+    for ev in sorted(dropped_events, key=lambda e: e.event_id):
+        if ev.start_time is None:
+            continue
+        ev_date = _ensure_kst(ev.start_time).date()
+        combined = f"{ev.citation} {ev.notes}".strip()
+        refund_deadlines = [
+            (cutoff, snippet)
+            for cutoff, alert_type, snippet in extract_days_before_deadlines(combined, ev_date)
+            if alert_type == "REFUND_DEADLINE"
+        ]
+        if not refund_deadlines and not (ev.cost_krw and ev.cost_krw > 0):
+            continue
+
+        if refund_deadlines:
+            cutoff_date, snippet = sorted(refund_deadlines, key=lambda pair: pair[0])[0]
+        else:
+            cutoff_date = ev_date - timedelta(days=1)
+            snippet = "포기 일정 응시료 환불 가능 여부 확인"
+
+        cost_tag = f" ({ev.cost_krw:,}원 취소·환불)" if (ev.cost_krw and ev.cost_krw > 0) else " (취소·환불)"
+        cp_start = datetime.combine(cutoff_date, time(9, 0), tzinfo=KST)
+        cp_end = datetime.combine(cutoff_date, time(9, 30), tzinfo=KST)
+        desc_lines = [
+            f"포기 확정 일정: {ev.title} (원래 일정: {ev_date.isoformat()})",
+            f"환불 기준: {snippet}",
+        ]
+        if ev.cost_krw and ev.cost_krw > 0:
+            desc_lines.append(f"환불 대상 예상 금액: {ev.cost_krw:,}원")
+
+        refund_entries.append(
+            CalendarEntry(
+                entry_id=f"{ev.event_id}_REFUND",
+                title=f"[환불 마감] {ev.title}{cost_tag}",
+                start_time=cp_start,
+                end_time=cp_end,
+                location="온라인 취소 신청",
+                description="\n".join(desc_lines),
+                is_checkpoint=True,
+                is_deadline=True,
+                create_checkpoints=False,
+            )
+        )
+    return refund_entries
 
 
 def _attach_alarms(vevent: icalendar.Event, entry: CalendarEntry) -> None:
@@ -456,6 +567,7 @@ def _build_markdown_summary(
     gcal_links: Sequence[GoogleCalendarLink],
     tbd_events: Sequence[Event],
     ics_content: str,
+    refund_entries: Sequence[CalendarEntry] = (),
     embed_ics_in_markdown: bool = True,
     download_url: Optional[str] = None,
 ) -> str:
@@ -463,7 +575,7 @@ def _build_markdown_summary(
     link_by_id = {link.event_id: link.url for link in gcal_links}
     lines: list[str] = [
         f"## 확정 일정 캘린더 출력 ({plan_label})",
-        f"- 확정 본 일정: **{len(main_entries)}건** / 자동 생성 체크포인트(D-7·D-3·D-1): **{len(checkpoint_entries)}건**",
+        f"- 확정 본 일정: **{len(main_entries)}건** / 자동 체크포인트(D-7·3·1 + 전날 22:00 점검): **{len(checkpoint_entries)}건**",
         "",
         "### 1. 확정 일정 및 구글 캘린더 원클릭 등록",
         "| 일시 (KST) | 일정명 | 권장 출발 | 구글 캘린더 |",
@@ -482,8 +594,16 @@ def _build_markdown_summary(
         link_md = f"[등록하기]({url})" if url else "-"
         lines.append(f"| {start_s}~{end_s} | {entry.title} | {dep_s} | {link_md} |")
 
+    if refund_entries:
+        lines.extend(["", "### 2. 포기 일정 환불 마감 보호 (자동 보존)"])
+        for rf in refund_entries:
+            rf_url = link_by_id.get(rf.entry_id, "")
+            rf_link = f" · [구글 캘린더 등록]({rf_url})" if rf_url else ""
+            lines.append(f"- **{rf.start_time.strftime('%m/%d(%a) %H:%M')}** {rf.title}{rf_link}")
+
     if tbd_events:
-        lines.extend(["", "### 2. 미확정(TBD) 보류 일정 (확정 후 추가 필요)"])
+        sec_no = 3 if refund_entries else 2
+        lines.extend(["", f"### {sec_no}. 미확정(TBD) 보류 일정 (확정 후 추가 필요)"])
         for ev in tbd_events:
             note = ev.tbd_note or "일시·장소 추후 확정"
             lines.append(f"- **{ev.title}**: {note}")
@@ -491,11 +611,12 @@ def _build_markdown_summary(
     has_absolute_download_url = bool(
         download_url and download_url.strip().startswith(("http://", "https://"))
     )
+    ics_sec_no = (3 if refund_entries else 2) + (1 if tbd_events else 0)
     if has_absolute_download_url:
         lines.extend(
             [
                 "",
-                "### 3. 표준 iCalendar (`.ics`) 일괄 다운로드",
+                f"### {ics_sec_no}. 표준 iCalendar (`.ics`) 일괄 다운로드",
                 f"- [확정 일정 .ics 다운로드]({download_url}) *(구글·애플·아웃룩 캘린더 일괄 가져오기 지원)*",
             ]
         )
@@ -503,8 +624,8 @@ def _build_markdown_summary(
         lines.extend(
             [
                 "",
-                "### 3. 표준 iCalendar (`.ics`) 일괄 등록",
-                f"- 확정 일정 {len(main_entries)}건과 D-7·D-3·D-1 체크포인트 {len(checkpoint_entries)}건이 포함된 표준 `.ics` 파일(`{filename}`)이 생성되었습니다.",
+                f"### {ics_sec_no}. 표준 iCalendar (`.ics`) 일괄 등록",
+                f"- 확정 일정 {len(main_entries)}건과 사전·전날 점검 체크포인트 {len(checkpoint_entries)}건이 포함된 표준 `.ics` 파일(`{filename}`)이 생성되었습니다.",
                 '- 전체 일괄 등록용 파일 코드가 필요하면 **".ics 원문 코드 보여줘"**라고 요청해 주세요.',
             ]
         )
@@ -513,7 +634,7 @@ def _build_markdown_summary(
         lines.extend(
             [
                 "",
-                "### 3. 표준 iCalendar (`.ics`) 일괄 등록 코드" if not has_absolute_download_url else "#### `.ics` 원문 코드",
+                f"### {ics_sec_no}. 표준 iCalendar (`.ics`) 일괄 등록 코드" if not has_absolute_download_url else "#### `.ics` 원문 코드",
                 "아래 내용을 `confirmed_schedule.ics`로 저장해 구글·애플·아웃룩 캘린더에 한 번에 가져올 수 있습니다.",
                 "",
                 "```ics",
@@ -530,10 +651,11 @@ def build_ics_output(
     plan_label: str,
     events: list[Event],
     travel_legs: Optional[list[TravelLegEvaluation]] = None,
+    dropped_events: Optional[Sequence[Event]] = None,
     embed_ics_in_markdown: bool = True,
     download_url: Optional[str] = None,
 ) -> IcsOutput:
-    """확정 일정 목록으로 표준 .ics 텍스트와 구글 캘린더 원클릭 등록 링크 생성."""
+    """확정 일정 목록으로 표준 .ics 텍스트(D-7/3/1 + D-1 22:00 + 포기 환불 마감)와 구글 캘린더 링크 생성."""
     leg_map = _index_travel_legs(travel_legs)
 
     main_entries: list[CalendarEntry] = []
@@ -551,6 +673,13 @@ def build_ics_output(
     checkpoint_entries: list[CalendarEntry] = []
     for entry in main_entries:
         checkpoint_entries.extend(build_checkpoint_entries(entry))
+
+    # 오프라인 일정 전날 밤(22:00 KST) 기상·준비물 최종 점검 VEVENT (일당 1건)
+    checkpoint_entries.extend(build_night_before_entries(main_entries))
+
+    # 포기 일정에 환불 마감/응시료가 있으면 본 시험은 제외하고 [환불 마감] 알람만 자동 보존
+    refund_entries = build_refund_checkpoint_entries(dropped_events or ())
+    checkpoint_entries.extend(refund_entries)
 
     all_entries = [*main_entries, *checkpoint_entries]
     ics_content = render_ics_from_entries(
@@ -587,6 +716,22 @@ def build_ics_output(
             )
         )
 
+    for rf in refund_entries:
+        gcal_links.append(
+            GoogleCalendarLink(
+                event_id=rf.entry_id,
+                title=rf.title,
+                url=build_google_calendar_url(
+                    title=rf.title,
+                    start_time=rf.start_time,
+                    end_time=rf.end_time,
+                    location=rf.location,
+                    details="포기 일정 환불 마감 확인",
+                    is_all_day=False,
+                ),
+            )
+        )
+
     safe_plan = re.sub(r"[^A-Za-z0-9]+", "_", plan_label).strip("_").lower() or "plan"
     filename = f"confirmed_schedule_{safe_plan}.ics"
 
@@ -598,6 +743,7 @@ def build_ics_output(
         gcal_links=gcal_links,
         tbd_events=tbd_events,
         ics_content=ics_content,
+        refund_entries=refund_entries,
         embed_ics_in_markdown=embed_ics_in_markdown,
         download_url=download_url,
     )
@@ -640,3 +786,54 @@ def parse_ics_text(ics_text: str) -> list[Event]:
         )
 
     return events
+
+
+def filter_calendar_events_by_window(
+    calendar_events: Sequence[Event],
+    reference_events: Sequence[Event],
+    *,
+    margin_days: int = DEFAULT_CALENDAR_WINDOW_MARGIN_DAYS,
+    max_events: int = MAX_IMPORTED_CALENDAR_EVENTS,
+) -> tuple[list[Event], int]:
+    """대형 기존 캘린더(.ics)에서 공고 일정 전후 ±margin_days 기간에 해당하는 일정만 O(M) 필터링.
+
+    반환: `(필터링된 기존 캘린더 일정 목록, 제외된 기간 외 일정 수)`
+    """
+    if not calendar_events:
+        return [], 0
+
+    ref_dates: list[date] = []
+    for ev in reference_events:
+        if ev.start_time is not None:
+            ref_dates.append(_ensure_kst(ev.start_time).date())
+        if ev.end_time is not None:
+            ref_dates.append(_ensure_kst(ev.end_time).date())
+        if ev.tbd_window_start is not None:
+            ref_dates.append(ev.tbd_window_start)
+        if ev.tbd_window_end is not None:
+            ref_dates.append(ev.tbd_window_end)
+
+    if not ref_dates:
+        ordered = sorted(
+            calendar_events,
+            key=lambda e: (e.start_time or datetime.max.replace(tzinfo=KST), e.event_id),
+        )
+        kept = list(ordered[:max_events])
+        return kept, max(0, len(ordered) - len(kept))
+
+    win_start = min(ref_dates) - timedelta(days=max(0, margin_days))
+    win_end = max(ref_dates) + timedelta(days=max(0, margin_days))
+
+    kept: list[Event] = []
+    for ev in calendar_events:
+        if ev.start_time is None:
+            continue
+        ev_start_d = _ensure_kst(ev.start_time).date()
+        ev_end_d = _ensure_kst(ev.end_time).date() if ev.end_time is not None else ev_start_d
+        if ev_end_d >= win_start and ev_start_d <= win_end:
+            kept.append(ev)
+
+    kept.sort(key=lambda e: (e.start_time or datetime.max.replace(tzinfo=KST), e.event_id))
+    if len(kept) > max_events:
+        kept = kept[:max_events]
+    return kept, max(0, len(calendar_events) - len(kept))

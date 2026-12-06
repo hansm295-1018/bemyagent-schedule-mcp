@@ -143,6 +143,73 @@ def _index_legs_by_to_event(
     return leg_map
 
 
+def _build_action_message_drafts(
+    *,
+    applied_levers: Sequence[ResolutionLever],
+    scheduled_events: Sequence[Event],
+    dropped_events: Sequence[Event],
+    alerts: Sequence[RefundAndRuleAlert],
+) -> list[tuple[str, str]]:
+    """적용된 해결 레버(회차 변경·유연 이동·포기/환불)별 복붙용 실전 연락 초안을 결정론적으로 생성."""
+    ev_by_id: dict[str, Event] = {e.event_id: e for e in [*scheduled_events, *dropped_events]}
+    refund_by_id: dict[str, str] = {
+        a.event_id: a.deadline_date
+        for a in alerts
+        if a.alert_type == "REFUND_DEADLINE" and a.deadline_date
+    }
+
+    drafts: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    for lv in applied_levers:
+        if not lv.target_event_ids:
+            continue
+        target_id = lv.target_event_ids[0]
+        ev = ev_by_id.get(target_id)
+        if ev is None:
+            continue
+
+        if lv.lever_type == "CHANGE_ROUND":
+            slot_str = (
+                f"{_ensure_kst(ev.start_time).strftime('%m/%d %H:%M')}~{_ensure_kst(ev.end_time).strftime('%H:%M')}"
+                if ev.start_time and ev.end_time
+                else "대체 회차"
+            )
+            label = f"[회차 변경 문의] {ev.title}"
+            msg = (
+                f"안녕하세요, {ev.title} 지원자입니다. 타 전형 일정과 겹쳐 "
+                f"안내된 {slot_str} 회차로 변경 요청드립니다. 확인 부탁드립니다."
+            )
+        elif lv.lever_type == "MOVE_FLEXIBLE_EVENT":
+            time_str = (
+                f"{_ensure_kst(ev.start_time).strftime('%m/%d %H:%M')}~{_ensure_kst(ev.end_time).strftime('%H:%M')}"
+                if ev.start_time and ev.end_time
+                else "조정 시간대"
+            )
+            label = f"[일정 조정 카톡] {ev.title}"
+            msg = (
+                f"안녕하세요! 시험·면접 일정이 겹쳐 '{ev.title}' 시간을 "
+                f"{time_str}로 옮겨도 괜찮을까요?"
+            )
+        elif lv.lever_type == "DROP_BY_PRIORITY":
+            cutoff = refund_by_id.get(ev.event_id)
+            if not (ev.cost_krw and ev.cost_krw > 0) and not cutoff:
+                continue
+            cost_txt = f"({ev.cost_krw:,}원)" if (ev.cost_krw and ev.cost_krw > 0) else ""
+            deadline_txt = f"{cutoff}까지 " if cutoff else ""
+            label = f"[취소·환불 체크] {ev.title}"
+            msg = f"'{ev.title}'{cost_txt} 불참 확정 — {deadline_txt}접수처에서 취소·환불 신청 진행 필요."
+        else:
+            continue
+
+        key = (label, msg)
+        if key not in seen:
+            seen.add(key)
+            drafts.append(key)
+
+    return drafts
+
+
 def _build_kakaotalk_share_text(
     *,
     plan_label: str,
@@ -150,7 +217,7 @@ def _build_kakaotalk_share_text(
     cost_summary: CostSummary,
     alerts: Sequence[RefundAndRuleAlert],
 ) -> str:
-    """카카오톡 '나에게 보내기'로 바로 복사·공유할 수 있는 10~15줄 모바일 요약 블록."""
+    """카카오톡 '나에게 보내기'로 바로 복사·공유할 수 있는 간결 모바일 요약 블록."""
     lines: list[str] = [f"[Be My Agent 확정 일정 요약 — {plan_label}]"]
 
     for day in day_timelines:
@@ -158,7 +225,9 @@ def _build_kakaotalk_share_text(
         lines.append(header)
         for st in day.steps:
             if st.step_type == "DEPART":
-                lines.append(f"  - {st.time_hhmm} 출발: {st.title}")
+                # 긴 출발지→도착지 전체 중복 대신 핵심 목적지만 간결 표기
+                short_dest = st.title.split("→")[-1].strip() if "→" in st.title else st.title
+                lines.append(f"  - {st.time_hhmm} 출발 → {short_dest}")
             elif st.step_type == "EVENT":
                 loc_part = f" @ {st.location}" if st.location else ""
                 lines.append(f"  - {st.time_hhmm} {st.title}{loc_part}")
@@ -183,6 +252,14 @@ def _build_kakaotalk_share_text(
     return "\n".join(lines)
 
 
+def _compute_wake_hhmm(first_dep_hhmm: str) -> str:
+    parts = first_dep_hhmm.split(":")
+    if len(parts) != 2:
+        return first_dep_hhmm
+    total_m = max(0, int(parts[0]) * 60 + int(parts[1]) - 60)
+    return f"{total_m // 60:02d}:{total_m % 60:02d}"
+
+
 def _build_briefing_markdown(
     *,
     plan_label: str,
@@ -190,8 +267,9 @@ def _build_briefing_markdown(
     cost_summary: CostSummary,
     alerts: Sequence[RefundAndRuleAlert],
     kakaotalk_share_text: str,
+    action_drafts: Sequence[tuple[str, str]] = (),
 ) -> str:
-    """D-Day 타임라인·비용 감사·환불/규정 경고·카카오톡 공유 블록을 빌더 잘림 방지 크기로 조립."""
+    """D-Day 타임라인·비용 감사·환불/규정 경고·실전 연락 초안을 빌더 잘림 방지 크기로 조립."""
     lines: list[str] = [
         f"## D-Day 실행 브리핑 및 비용·규정 감사 ({plan_label})",
         (
@@ -206,10 +284,12 @@ def _build_briefing_markdown(
             f"- **포기 일정 환불 확인 금액**: {cost_summary.dropped_event_cost_at_risk_krw:,}원"
         )
 
-    lines.extend(["", "### 1. 날짜별 D-Day 타임라인 *(퇴실·정리 버퍼 10분 반영)*"])
+    lines.extend(["", "### 1. 날짜별 D-Day 타임라인 *(퇴실 버퍼 10분 · 전날 22:00 점검 반영)*"])
     for day in day_timelines:
+        first_dep = next((s.time_hhmm for s in day.steps if s.step_type == "DEPART"), None)
+        wake_tag = f" · 권장 기상 `{_compute_wake_hhmm(first_dep)}`" if first_dep else ""
         chk = f" · 준비물: {', '.join(day.checklist_items)}" if day.checklist_items else ""
-        lines.append(f"#### {day.date_str} ({day.weekday_ko}){chk}")
+        lines.append(f"#### {day.date_str} ({day.weekday_ko}){wake_tag}{chk}")
         lines.extend(["| 시각 | 내용 | 경로/장소 |", "|---|---|---|"])
 
         steps = day.steps
@@ -252,6 +332,12 @@ def _build_briefing_markdown(
         lines.append("### 2. 환불 마감 · 규정 감사")
         for a in alerts:
             lines.append(f"- `[{a.alert_type}]` **{a.title}**: {a.message}")
+
+    if action_drafts:
+        sec_no = 3 if alerts else 2
+        lines.extend(["", f"### {sec_no}. 실전 조율 연락 초안 (복사해서 바로 전송)"])
+        for label, msg in action_drafts:
+            lines.append(f"- **{label}**: {msg}")
 
     _ = kakaotalk_share_text  # 상위 JSON의 kakaotalk_share_text 필드로 단독 반환해 중복 제거
     return "\n".join(lines).strip()
@@ -507,6 +593,12 @@ def build_dday_briefing(
             )
         )
 
+    action_drafts = _build_action_message_drafts(
+        applied_levers=applied_levers,
+        scheduled_events=scheduled_events,
+        dropped_events=dropped_events,
+        alerts=alerts,
+    )
     kakaotalk_share_text = _build_kakaotalk_share_text(
         plan_label=plan_label,
         day_timelines=day_timelines,
@@ -519,6 +611,7 @@ def build_dday_briefing(
         cost_summary=cost_summary,
         alerts=alerts,
         kakaotalk_share_text=kakaotalk_share_text,
+        action_drafts=action_drafts,
     )
 
     return DdayBriefingReport(

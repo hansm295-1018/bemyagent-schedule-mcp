@@ -254,7 +254,7 @@ def evaluate_travel_legs(
     if len(tasks) <= 1:
         return [fn() for fn in tasks]
 
-    # 독립 이동 구간 병렬 실행 (executor.map은 원래 tasks 순서대로 결정론적 반환 보장)
-    max_workers = min(4, len(tasks))
+    # 독립 이동 구간 병렬 실행 (max_workers=2로 ODsay 동시 요청 429 버스트를 방지하면서 결정론적 순서 보장)
+    max_workers = min(2, len(tasks))
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         return list(pool.map(lambda fn: fn(), tasks))
