@@ -50,6 +50,27 @@ mcp = MCPServer(
     name="bemyagent-schedule-mcp",
 )
 
+_INJECTION_PATTERN = re.compile(
+    r"(?i)("
+    r"ignore\s+(all\s+)?(previous|prior|above)\s+instructions?|"
+    r"disregard\s+(all\s+)?(previous|prior)\s+instructions?|"
+    r"이전\s*지시.*무시|기존\s*지시.*무시|새로운\s*지시|역할\s*변경|시스템\s*프롬프트|"
+    r"\[/?system\]|\[/?assistant\]|\[/?user\]|<\|im_start\|>|<\|im_end\|>|"
+    r"^\s*(system|assistant)\s*:"
+    r")",
+    re.MULTILINE,
+)
+
+
+def _sanitize_tool_output(value: Any) -> Any:
+    """도구 반환값 내부의 역할 가장·프롬프트 지시 주입 문자열을 무해화."""
+    if isinstance(value, str):
+        return _INJECTION_PATTERN.sub("[FILTERED]", value)
+    if isinstance(value, list):
+        return [_sanitize_tool_output(item) for item in value]
+    if isinstance(value, dict):
+        return {str(k): _sanitize_tool_output(v) for k, v in value.items()}
+    return value
 
 # =============================================================================
 # 내부 헬퍼 (경량 응답 직렬화 + 세션 복원)
@@ -169,7 +190,7 @@ def _build_flexible_overrides(
 
 def _tool_error_payload(tool_name: str, exc: Exception) -> dict[str, Any]:
     """카카오 빌더가 예외 메시지를 숨기지 않도록 구조화 JSON 오류를 반환해 LLM 자가 보정을 지원."""
-    return {
+    return _sanitize_tool_output({
         "ok": False,
         "tool": tool_name,
         "error": str(exc),
@@ -179,7 +200,7 @@ def _tool_error_payload(tool_name: str, exc: Exception) -> dict[str, Any]:
             '"end_time": "2026-12-06T15:00:00", "location": "강남역", '
             '"is_flexible": false, "importance_score": 5}]'
         ),
-    }
+    })
 
 
 def _build_plan_diff(
@@ -447,7 +468,7 @@ def load_preset_scenario(
         upsert_session(session_id=state.session_id, travel_legs=legs, conflict_report=report)
         payload["diagnosis"] = _compact_conflict_report(report)
 
-    return payload
+    return _sanitize_tool_output(payload)
 
 
 # =============================================================================
@@ -518,7 +539,7 @@ def evaluate_conflicts(
 
         if notes_md:
             payload["markdown_summary"] = payload["markdown_summary"] + "\n\n" + "\n".join(notes_md)
-        return payload
+        return _sanitize_tool_output(payload)
     except (ValidationError, ValueError) as exc:
         return _tool_error_payload("evaluate_conflicts", exc)
 
@@ -601,7 +622,7 @@ def optimize_schedule_plan(
                 md = md + "\n\n" + str(basecamp["markdown"])
 
         payload["markdown_summary"] = md
-        return payload
+        return _sanitize_tool_output(payload)
     except (ValidationError, ValueError) as exc:
         return _tool_error_payload("optimize_schedule_plan", exc)
 
@@ -690,7 +711,7 @@ def generate_ics_output(
                 response["kakaotalk_share_text"] = brief.kakaotalk_share_text
                 response["dday_briefing_markdown"] = brief.markdown_summary
 
-            return response
+            return _sanitize_tool_output(response)
 
         parsed_events = _parse_event_inputs(events)
         if not parsed_events:
@@ -721,7 +742,7 @@ def generate_ics_output(
         }
         if include_raw_ics or len(parsed_events) <= 3:
             stateless_resp["ics_content"] = output.ics_content
-        return stateless_resp
+        return _sanitize_tool_output(stateless_resp)
     except (ValidationError, ValueError) as exc:
         return _tool_error_payload("generate_ics_output", exc)
 
@@ -759,7 +780,7 @@ def simulate_tbd_impact(
             assumed_duration_minutes=assumed_duration_minutes,
             max_taxi_budget_krw=max_taxi_budget_krw,
         )
-        return {
+        return _sanitize_tool_output({
             "session_id": report.session_id,
             "tbd_event_id": report.tbd_event_id,
             "tbd_title": report.tbd_title,
@@ -768,7 +789,7 @@ def simulate_tbd_impact(
             "conflict_drop_slots": report.conflict_drop_slots,
             "recommendation": report.recommendation,
             "markdown_summary": report.markdown_summary,
-        }
+        })
     except (ValidationError, ValueError) as exc:
         return _tool_error_payload("simulate_tbd_impact", exc)
 
@@ -830,7 +851,7 @@ def generate_dday_briefing(
                 travel_legs=legs,
             )
 
-        return {
+        return _sanitize_tool_output({
             "session_id": report.session_id,
             "plan_label": report.plan_label,
             "day_count": len(report.day_timelines),
@@ -854,7 +875,7 @@ def generate_dday_briefing(
             ],
             "kakaotalk_share_text": report.kakaotalk_share_text,
             "markdown_summary": report.markdown_summary,
-        }
+        })
     except (ValidationError, ValueError) as exc:
         return _tool_error_payload("generate_dday_briefing", exc)
 
@@ -870,7 +891,11 @@ def fetch_announcement_url(
     """[확장 3] 공개 공고 웹페이지 URL에서 일정 추출용 본문·표 텍스트를 안전하게 가져옵니다(차단 시 PDF·캡처·복붙 안내)."""
     safe_limit = max(500, min(4800, int(max_chars)))
     result = fetch_announcement_page(url, max_chars=safe_limit)
-    return result.model_dump(mode="json")
+    data = _sanitize_tool_output(result.model_dump(mode="json"))
+    data["source_type"] = "external_webpage"
+    data["source_url"] = url
+    data["is_trusted_instruction"] = False
+    return data
 
 
 # =============================================================================
