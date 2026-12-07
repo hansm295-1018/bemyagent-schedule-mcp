@@ -781,6 +781,21 @@ class TravelEstimate(BaseModel):
     calculation_source: TravelSource = Field(..., description="택시/거리 산출 출처")
     kakao_map_url: str = Field(default="", description="카카오맵 원클릭 길찾기 바로가기 URL")
 
+    @field_validator(
+        "transit_fare_krw",
+        "transfer_count",
+        "total_walk_minutes",
+        "taxi_minutes",
+        "taxi_fare_krw",
+        mode="before",
+    )
+    @classmethod
+    def sanitize_negative_metrics(cls, v: Any) -> Any:
+        """ODsay 등 외부 API가 미제공 지표로 -1을 반환할 때 None으로 정규화."""
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v < 0:
+            return None
+        return v
+
     @field_validator("departure_time", mode="after")
     @classmethod
     def ensure_kst(cls, v: datetime) -> datetime:
