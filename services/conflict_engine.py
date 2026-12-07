@@ -187,6 +187,36 @@ def find_tbd_window_overlaps(
     return matches
 
 
+def find_tbd_pair_overlaps(
+    tbd_windows: Sequence[TbdWindow],
+) -> list[tuple[TbdWindow, TbdWindow, date, date]]:
+    """두 미확정(TBD) 일정의 추정 기간이 서로 교차하는 위험 구간을 결정론적으로 탐지."""
+    ranged: list[tuple[date, date, TbdWindow]] = []
+    for tbd in tbd_windows:
+        if tbd.window_start is None and tbd.window_end is None:
+            continue
+        start_d = tbd.window_start or tbd.window_end
+        end_d = tbd.window_end or tbd.window_start
+        assert start_d is not None and end_d is not None
+        if start_d > end_d:
+            start_d, end_d = end_d, start_d
+        ranged.append((start_d, end_d, tbd))
+
+    ranged.sort(key=lambda item: (item[0], item[1], item[2].block_id))
+    pairs: list[tuple[TbdWindow, TbdWindow, date, date]] = []
+    for i in range(len(ranged)):
+        a_start, a_end, a_tbd = ranged[i]
+        for j in range(i + 1, len(ranged)):
+            b_start, b_end, b_tbd = ranged[j]
+            if b_start > a_end:
+                break
+            ov_start = max(a_start, b_start)
+            ov_end = min(a_end, b_end)
+            if ov_start <= ov_end:
+                pairs.append((a_tbd, b_tbd, ov_start, ov_end))
+    return pairs
+
+
 # =============================================================================
 # 2. 얇은 Event 어댑터 (MCP Tool 3 연동 영역)
 # =============================================================================
@@ -450,6 +480,26 @@ def diagnose_conflicts(
                 None,
                 f"미확정(TBD) '{tbd.title}' 잠재 중첩 ({win_label})",
                 f"추정 기간({win_label}) 내에 확정 일정({overlap_titles})이 존재해 일시 확정 즉시 재진단이 필요합니다.",
+            )
+        )
+
+    # 5-2) 위험/과밀 - TBD ↔ TBD 상호 기간 중첩 (TBD_POTENTIAL_OVERLAP)
+    for tbd_a, tbd_b, ov_start, ov_end in find_tbd_pair_overlaps(tbds):
+        ov_label = (
+            f"{ov_start.isoformat()}~{ov_end.isoformat()}"
+            if ov_start != ov_end
+            else ov_start.isoformat()
+        )
+        raw_items.append(
+            (
+                "WARNING",
+                "TBD_POTENTIAL_OVERLAP",
+                ov_start.isoformat(),
+                [tbd_a.block_id, tbd_b.block_id],
+                ov_label,
+                None,
+                f"미확정(TBD) 구간 상호 중첩: '{tbd_a.title}' ↔ '{tbd_b.title}' ({ov_label})",
+                f"두 미확정 일정의 추정 기간이 {ov_label} 구간에서 겹쳐 동시 배정 시 충돌 위험이 있습니다.",
             )
         )
 
