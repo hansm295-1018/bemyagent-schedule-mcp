@@ -276,7 +276,7 @@ class AlternativeSlotInput(BaseModel):
 
     slot_id: Optional[str | int] = Field(
         default=None,
-        description="대체 회차 ID (예: ROUND_2, 생략 시 자동 생성)",
+        description="대체 회차 식별자 (예: ROUND_2)",
     )
     label: Optional[str] = Field(
         default=None,
@@ -292,13 +292,12 @@ class AlternativeSlotInput(BaseModel):
     )
     entry_deadline: Optional[str] = Field(
         default=None,
-        description="대체 회차 입실마감 시각 ISO 8601 KST (선택)",
+        description="대체 회차 입실마감 시각 ISO 8601 KST",
     )
     location: Optional[str] = Field(
         default=None,
-        description="대체 회차 장소 (원래 장소와 같으면 생략 가능)",
+        description="대체 회차 장소명 또는 주소",
     )
-
 
 class EventInput(BaseModel):
     """MCP 도구 호출 시 LLM에게 정확한 일정 입력 필드를 안내하는 관대한 입력 스키마.
@@ -311,11 +310,11 @@ class EventInput(BaseModel):
 
     event_id: Optional[str | int] = Field(
         default=None,
-        description="고유 일정 ID (예: EVT_01, 생략 시 자동 생성)",
+        description="고유 일정 식별자 (예: EVT_01)",
     )
     title: Optional[str] = Field(
         default=None,
-        description="일정명 (필수, 예: 팀 회의, A기업 필기시험)",
+        description="일정명 (예: 팀 회의, A기업 필기시험)",
     )
     category: Optional[str] = Field(
         default="FIXED_EVENT",
@@ -347,11 +346,11 @@ class EventInput(BaseModel):
     )
     is_online: Optional[bool | str] = Field(
         default=False,
-        description="온라인·비대면 일정 여부 (true면 이동시간 제외)",
+        description="온라인·비대면 일정 여부",
     )
     importance_score: Optional[int | float | str] = Field(
         default=None,
-        description="사용자 중요도 1~5점 (선택)",
+        description="사용자 중요도 점수 (1~5 정수)",
     )
     event_subtype: Optional[str] = Field(
         default=None,
@@ -367,7 +366,7 @@ class EventInput(BaseModel):
     )
     citation: Optional[str] = Field(
         default="",
-        description="공고문 원문 근거 (선택)",
+        description="공고문 원문 근거 문장",
     )
     alternative_slots: Optional[list[AlternativeSlotInput]] = Field(
         default=None,
@@ -375,11 +374,11 @@ class EventInput(BaseModel):
     )
     tbd_window_start: Optional[str] = Field(
         default=None,
-        description="TBD 추정 시작일 YYYY-MM-DD (선택)",
+        description="미확정(TBD) 일정 추정 시작일 (YYYY-MM-DD)",
     )
     tbd_window_end: Optional[str] = Field(
         default=None,
-        description="TBD 추정 종료일 YYYY-MM-DD (선택)",
+        description="미확정(TBD) 일정 추정 종료일 (YYYY-MM-DD)",
     )
     cost_krw: Optional[int | str] = Field(
         default=None,
@@ -487,7 +486,7 @@ class Event(BaseModel):
     end_time: Optional[datetime] = Field(default=None, description="종료 시각 (ISO 8601 KST)")
     entry_deadline: Optional[datetime] = Field(
         default=None,
-        description="공고문에 명시된 입실마감 시각 (없으면 유형별 기본 버퍼 적용)",
+        description="입실마감 시각 (ISO 8601 KST)",
     )
     location: Optional[str] = Field(default=None, description="오프라인 장소명 또는 도로명 주소")
     is_tbd: bool = Field(default=False, description="날짜·시간·장소 미확정 여부")
@@ -504,11 +503,11 @@ class Event(BaseModel):
     # --- F2~F4 결정론적 계산을 위한 확장 필드 (모두 안전 기본값 보유) ---
     event_subtype: EventSubtype = Field(
         default="other",
-        description="유형별 기본 입실 버퍼 분기용 (exam=30m, interview=20m, 기타=10m)",
+        description="세부 일정 유형 (exam | interview | meeting | personal | deadline | checkpoint | other)",
     )
     is_online: bool = Field(
         default=False,
-        description="온라인/비대면 일정 여부 (True면 이동시간 계산 제외)",
+        description="온라인·비대면 일정 여부",
     )
     source_type: SourceType = Field(
         default="announcement",
@@ -868,7 +867,7 @@ class ConflictReport(BaseModel):
     default_origin: str
     origin_confirmed: bool = Field(
         default=True,
-        description="사용자가 기준 출발지를 직접 입력했는지 여부 (False면 임시 기본값 적용 안내)",
+        description="기준 출발지 명시 입력 여부",
     )
     total_events: int
     impossible_count: int = Field(..., ge=0)
