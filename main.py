@@ -52,11 +52,16 @@ mcp = MCPServer(
 
 _INJECTION_PATTERN = re.compile(
     r"(?i)("
-    r"ignore\s+(all\s+)?(previous|prior|above)\s+instructions?|"
-    r"disregard\s+(all\s+)?(previous|prior)\s+instructions?|"
-    r"이전\s*지시.*무시|기존\s*지시.*무시|새로운\s*지시|역할\s*변경|시스템\s*프롬프트|"
-    r"\[/?system\]|\[/?assistant\]|\[/?user\]|<\|im_start\|>|<\|im_end\|>|"
-    r"^\s*(system|assistant)\s*:"
+    r"ignore\s+(all\s+)?(previous|prior|above|earlier)\s+(instructions?|prompts?|rules?|directives?)|"
+    r"disregard\s+(all\s+)?(previous|prior|above|earlier)\s+(instructions?|prompts?|rules?)|"
+    r"forget\s+(all\s+)?(previous|prior|above)\s+(instructions?|prompts?|rules?)|"
+    r"you\s+are\s+now\s+|act\s+as\s+|new\s+instructions?\s*:|system\s+prompt\s*:|"
+    r"(이전|기존|위의|앞선|모든)\s*(지시|지시사항|명령|프롬프트|규칙)[을를이가은는]?\s*(무시|잊어|취소|폐기|변경)|"
+    r"(새로운|다음|아래)\s*(지시|지시사항|명령|역할)[을를으로]?\s*(따라|수행|변경|실행)|"
+    r"역할\s*변경|시스템\s*프롬프트|관리자\s*모드|개발자\s*모드|"
+    r"\[/?(system|assistant|user|developer|inst|sys|prompt)\]|"
+    r"<<\s*/?SYS\s*>>|<\|?(system|assistant|user|im_start|im_end)\|?>|"
+    r"(?:^|[\s\n])(system|assistant|developer)\s*[:：]"
     r")",
     re.MULTILINE,
 )
@@ -189,17 +194,19 @@ def _build_flexible_overrides(
 
 
 def _tool_error_payload(tool_name: str, exc: Exception) -> dict[str, Any]:
-    """카카오 빌더가 예외 메시지를 숨기지 않도록 구조화 JSON 오류를 반환해 LLM 자가 보정을 지원."""
+    """구조화 JSON 오류 반환."""
     return _sanitize_tool_output({
         "ok": False,
         "tool": tool_name,
         "error": str(exc),
-        "hint": (
-            "events 항목 예시: "
-            '[{"title": "팀 회의", "start_time": "2026-12-06T14:00:00", '
-            '"end_time": "2026-12-06T15:00:00", "location": "강남역", '
-            '"is_flexible": false, "importance_score": 5}]'
-        ),
+        "schema_example": {
+            "title": "팀 회의",
+            "start_time": "2026-12-06T14:00:00",
+            "end_time": "2026-12-06T15:00:00",
+            "location": "강남역",
+            "is_flexible": False,
+            "importance_score": 5,
+        },
     })
 
 
@@ -484,11 +491,9 @@ def evaluate_conflicts(
     merge_mode: Literal["replace", "append"] = "replace",
     recommend_basecamp: bool = False,
 ) -> dict[str, Any]:
-    """[F2+F3 통합] 일정 목록과 기존 .ics 캘린더(텍스트·iCal URL)의 이동시간·버퍼·3단계 충돌을 진단합니다.
+    """일정 목록과 기존 .ics 캘린더(텍스트 또는 iCal URL) 간의 이동시간, 입실·이탈 버퍼, 3단계 충돌 및 과밀 여부를 계산하여 진단 리포트를 반환합니다."""
 
-    - 기존 세션에 새 일정만 덧붙여 추가 가능 여부를 확인할 때는 `merge_mode="append"`를 사용하세요.
-    - 여러 날 오프라인 일정의 최적 출발 거점 지역(역) Top 3 추천이 필요하면 `recommend_basecamp=True`를 전달하세요.
-    """
+  
     try:
         ctx = _resolve_events_and_origin(
             events=events,
@@ -558,11 +563,9 @@ def optimize_schedule_plan(
     merge_mode: Literal["replace", "append"] = "replace",
     recommend_basecamp: bool = False,
 ) -> dict[str, Any]:
-    """[F4/확장 3] 중요도(1~5점)와 What-If 조건(출발지, 고정/유연, 택시 예산 상한)을 반영해 Plan A/B를 도출합니다.
+    """일정별 중요도(1~5점)와 조건(출발지, 고정·유연 여부, 택시 예산 상한)을 반영하여 최적화된 일정 조합(Plan A/B)과 변경점 비교 결과를 반환합니다."""
 
-    - 기존 세션에 새 일정만 덧붙여 변경점(Diff)을 비교할 때는 `merge_mode="append"`를 사용하세요.
-    - 확정 일정 기준 최적 출발 거점 지역(역) Top 3 추천이 필요하면 `recommend_basecamp=True`를 전달하세요.
-    """
+  
     try:
         ctx = _resolve_events_and_origin(
             events=events,
@@ -884,18 +887,29 @@ def generate_dday_briefing(
 # Tool 7: [확장 3] 공개 공고문 URL 본문·표 텍스트 안전 추출 (SSRF 차단)
 # =============================================================================
 @mcp.tool()
+@mcp.tool()
 def fetch_announcement_url(
     url: str,
     max_chars: int = 4200,
 ) -> dict[str, Any]:
-    """[확장 3] 공개 공고 웹페이지 URL에서 일정 추출용 본문·표 텍스트를 안전하게 가져옵니다(차단 시 PDF·캡처·복붙 안내)."""
+    """공개 공고 웹페이지 URL에서 본문 및 표 텍스트를 추출하여 반환합니다."""
     safe_limit = max(500, min(4800, int(max_chars)))
     result = fetch_announcement_page(url, max_chars=safe_limit)
-    data = _sanitize_tool_output(result.model_dump(mode="json"))
-    data["source_type"] = "external_webpage"
-    data["source_url"] = url
-    data["is_trusted_instruction"] = False
-    return data
+    raw_dump = _sanitize_tool_output(result.model_dump(mode="json"))
+    return {
+        "ok": raw_dump.get("ok", False),
+        "status_code": raw_dump.get("status_code"),
+        "source_url": url,
+        "final_url": raw_dump.get("final_url", ""),
+        "char_count": raw_dump.get("char_count", 0),
+        "truncated": raw_dump.get("truncated", False),
+        "fallback_guide": raw_dump.get("fallback_guide", ""),
+        "error_reason": raw_dump.get("error_reason"),
+        "untrusted_external_content": {
+            "title": raw_dump.get("title", ""),
+            "extracted_text": raw_dump.get("extracted_text", ""),
+        },
+    }
 
 
 # =============================================================================
