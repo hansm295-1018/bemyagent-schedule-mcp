@@ -592,13 +592,7 @@ def _build_plan_markdown(
         else:
             lines.append("- 별도 조정 없이 원안 그대로 실행 가능합니다.")
 
-    lines.extend(
-        [
-            "",
-            "### 다음 단계 (Turn 2-2)",
-            "`Plan A 확정` 또는 `Plan B 확정`을 입력하시면 표준 `.ics` 파일 코드와 구글 캘린더 원클릭 등록 링크를 생성합니다.",
-        ]
-    )
+   
     return "\n".join(lines)
 
 
