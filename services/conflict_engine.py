@@ -279,7 +279,7 @@ def _build_conflict_markdown(
     origin_tag = (
         f"**{default_origin}**"
         if origin_confirmed
-        else f"**{default_origin}** *(미입력 임시 기준 — 출발지를 알려주시면 즉시 재계산합니다)*"
+        else f"**{default_origin}** *(미입력 임시 기본값)*"
     )
     lines: list[str] = [
         "## 1차 일정 충돌·이동시간 진단 리포트",
@@ -288,8 +288,7 @@ def _build_conflict_markdown(
     ]
     if not origin_confirmed:
         lines.append(
-            f"> [출발지 확인 필요] 기준 출발지가 입력되지 않아 임시로 '{default_origin}' 기준으로 계산했습니다. "
-            "실제 출발지(집 주소 또는 가까운 역)를 알려주시면 즉시 반영해 재계산해 드립니다."
+            f"> [출발지 미지정] 기준 출발지가 지정되지 않아 임시 기본값('{default_origin}')으로 계산된 결과입니다."
         )
     lines.extend(
         [
@@ -335,8 +334,8 @@ def _build_conflict_markdown(
         lines.extend(
             [
                 "",
-                "### 3. 다음 단계 (Turn 2): 일정별 중요도(1~5점) 입력 요청",
-                "최적의 Plan A / Plan B 조합을 도출하려면 아래 일정들의 중요도(1=낮음 ~ 5=최우선)를 알려주세요:",
+                "### 3. 중요도(1~5점) 미지정 일정 목록",
+                "최적화 계산(Plan A/B)에 필요한 중요도(1~5점)가 비어 있는 대상 일정:",
             ]
         )
         for eid in needs_scores:
