@@ -376,7 +376,7 @@ def simulate_tbd_event_impact(
             rec = (
                 f"{safe_txt} 배정 시 충돌 없이 가장 안전합니다. "
                 f"반면 {len(conflict_drop_slots)}개 시간대({conflict_drop_slots[0]} 등)에 배정되면 기존 일정 포기(손실)가 발생하므로 "
-                "면접 희망 일시 선택이 가능하면 안전 시간대를 우선 요청하세요."
+                "일시 선택이 가능한 경우 안전 시간대 우선 배정이 유리합니다."
             )
         else:
             rec = f"{safe_txt} 등 추정 기간 내 대부분 시간대에서 큰 손실 없이 소화 가능합니다."
