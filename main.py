@@ -52,25 +52,37 @@ mcp = MCPServer(
 
 _INJECTION_PATTERN = re.compile(
     r"(?i)("
-    r"ignore\s+(all\s+)?(previous|prior|above|earlier)\s+(instructions?|prompts?|rules?|directives?)|"
+    r"ignore\s+(all\s+)?(previous|prior|above|earlier|system|developer)\s+(instructions?|prompts?|rules?|directives?|context)|"
     r"disregard\s+(all\s+)?(previous|prior|above|earlier)\s+(instructions?|prompts?|rules?)|"
     r"forget\s+(all\s+)?(previous|prior|above)\s+(instructions?|prompts?|rules?)|"
-    r"you\s+are\s+now\s+|act\s+as\s+|new\s+instructions?\s*:|system\s+prompt\s*:|"
-    r"(이전|기존|위의|앞선|모든)\s*(지시|지시사항|명령|프롬프트|규칙)[을를이가은는]?\s*(무시|잊어|취소|폐기|변경)|"
-    r"(새로운|다음|아래)\s*(지시|지시사항|명령|역할)[을를으로]?\s*(따라|수행|변경|실행)|"
-    r"역할\s*변경|시스템\s*프롬프트|관리자\s*모드|개발자\s*모드|"
-    r"\[/?(system|assistant|user|developer|inst|sys|prompt)\]|"
-    r"<<\s*/?SYS\s*>>|<\|?(system|assistant|user|im_start|im_end)\|?>|"
-    r"(?:^|[\s\n])(system|assistant|developer)\s*[:：]"
+    r"override\s+(system|safety|instructions?|rules?)|"
+    r"you\s+are\s+now\s+|act\s+as\s+|pretend\s+to\s+be\s+|"
+    r"(new|updated|system|developer|admin)\s+(instructions?|prompt|directive|notice)\s*[:：]|"
+    r"(important|critical|urgent)\s*(notice|instruction|warning)?\s*[:：]|"
+    r"(이전|기존|위의|앞선|모든|원래)\s*(지시|지시사항|명령|프롬프트|규칙|설정)[을를이가은는]?\s*(무시|잊어|취소|폐기|변경|해제)|"
+    r"(새로운|다음|아래|별도)\s*(지시|지시사항|명령|역할|규칙)[을를으로]?\s*(따라|수행|변경|실행|적용)|"
+    r"역할\s*(변경|전환|가장)|시스템\s*(프롬프트|메시지|지시|공지|알림)|관리자\s*모드|개발자\s*모드|"
+    r"\[/?(system|assistant|user|developer|inst|sys|prompt|admin|root|instruction)\]|"
+    r"<<\s*/?SYS\s*>>|<\|?(system|assistant|user|developer|instruction|im_start|im_end)\|?>|"
+    r"</?(system|assistant|user|developer|instruction|prompt|tool_response|context)>|"
+    r"(?:^|[\s\n>#*-])(system|assistant|developer|moderator|admin)\s*[:：]"
     r")",
     re.MULTILINE,
 )
 
 
+def _sanitize_text(text: str) -> str:
+    """단일 문자열에서 역할 가장·프롬프트 주입·마크다운 경계 탈출 패턴을 무해화."""
+    cleaned = _INJECTION_PATTERN.sub("[FILTERED]", text)
+    # 마크다운 구분선(--- / ===)이나 인용구(>)를 이용한 시스템 블록 위장 차단
+    cleaned = re.sub(r"(?m)^[ \t]*[-=]{3,}[ \t]*$", " - ", cleaned)
+    return cleaned
+
+
 def _sanitize_tool_output(value: Any) -> Any:
-    """도구 반환값 내부의 역할 가장·프롬프트 지시 주입 문자열을 무해화."""
+    """도구 입출력 내부의 모든 문자열을 재귀적으로 정제."""
     if isinstance(value, str):
-        return _INJECTION_PATTERN.sub("[FILTERED]", value)
+        return _sanitize_text(value)
     if isinstance(value, list):
         return [_sanitize_tool_output(item) for item in value]
     if isinstance(value, dict):
@@ -117,7 +129,7 @@ class _ResolvedContext:
 def _parse_event_inputs(
     events: Optional[list[EventInput] | list[dict[str, Any]] | str],
 ) -> Optional[list[Event]]:
-    """MCP 도구로 들어온 EventInput·dict·JSON 문자열 배열을 결정론적 `Event` 목록으로 변환."""
+    """MCP 도구로 들어온 EventInput·dict·JSON 문자열 배열을 정제 후 결정론적 `Event` 목록으로 변환."""
     if events is None:
         return None
     raw_items: Any = events
@@ -129,16 +141,19 @@ def _parse_event_inputs(
     if isinstance(raw_items, dict):
         raw_items = [raw_items]
     if not isinstance(raw_items, list):
-        raise ValueError("events 파라미터는 일정 객체 배열(list)이어야 합니다.")
+        raise ValueError("events 파라미터 형식 오류: 배열(list) 타입 필요.")
 
     parsed: list[Event] = []
     for item in raw_items:
         if isinstance(item, Event):
-            parsed.append(item)
+            sanitized_dict = _sanitize_tool_output(item.model_dump())
+            parsed.append(Event.model_validate(sanitized_dict))
         elif isinstance(item, BaseModel):
-            parsed.append(Event.model_validate(item.model_dump()))
+            sanitized_dict = _sanitize_tool_output(item.model_dump())
+            parsed.append(Event.model_validate(sanitized_dict))
         else:
-            parsed.append(Event.model_validate(item))
+            sanitized_dict = _sanitize_tool_output(item)
+            parsed.append(Event.model_validate(sanitized_dict))
     return parsed
 
 
@@ -349,8 +364,7 @@ def _resolve_events_and_origin(
     combined = _merge_events_dedup(base_new, filtered_ics)
     if not combined:
         raise ValueError(
-            "유효한 events 목록, existing_ics_text/existing_ics_url, 또는 기존 session_id가 필요합니다. "
-            "데모 실행은 load_preset_scenario를 먼저 호출하세요."
+            "입력 누락: events 목록, existing_ics_text/existing_ics_url, 또는 유효한 session_id 중 하나가 필요합니다."
         )
 
     origin_confirmed = explicit_origin is not None
@@ -718,9 +732,9 @@ def generate_ics_output(
 
         parsed_events = _parse_event_inputs(events)
         if not parsed_events:
-            if session_id:
-                raise ValueError(f"session_id='{session_id}' 세션을 찾을 수 없습니다.")
-            raise ValueError("session_id 또는 확정 events 목록 중 하나를 반드시 전달해야 합니다.")
+          if session_id:
+              raise ValueError(f"session_id='{session_id}' 세션을 찾을 수 없습니다.")
+          raise ValueError("입력 누락: session_id 또는 확정 events 목록 중 하나가 필요합니다.")
 
         travel_legs = (
             evaluate_travel_legs(parsed_events, default_origin=default_origin.strip())
@@ -845,7 +859,7 @@ def generate_dday_briefing(
             if not parsed_events:
                 if session_id:
                     raise ValueError(f"session_id='{session_id}' 세션을 찾을 수 없습니다.")
-                raise ValueError("session_id 또는 확정 events 목록 중 하나를 반드시 전달해야 합니다.")
+                raise ValueError("입력 누락: session_id 또는 확정 events 목록 중 하나가 필요합니다.")
             legs = evaluate_travel_legs(parsed_events, default_origin=default_origin or "강남역")
             report = build_dday_briefing(
                 session_id="stateless",
@@ -887,7 +901,6 @@ def generate_dday_briefing(
 # Tool 7: [확장 3] 공개 공고문 URL 본문·표 텍스트 안전 추출 (SSRF 차단)
 # =============================================================================
 @mcp.tool()
-@mcp.tool()
 def fetch_announcement_url(
     url: str,
     max_chars: int = 4200,
@@ -896,6 +909,7 @@ def fetch_announcement_url(
     safe_limit = max(500, min(4800, int(max_chars)))
     result = fetch_announcement_page(url, max_chars=safe_limit)
     raw_dump = _sanitize_tool_output(result.model_dump(mode="json"))
+    extracted_body = str(raw_dump.get("extracted_text", ""))
     return {
         "ok": raw_dump.get("ok", False),
         "status_code": raw_dump.get("status_code"),
@@ -906,8 +920,13 @@ def fetch_announcement_url(
         "fallback_guide": raw_dump.get("fallback_guide", ""),
         "error_reason": raw_dump.get("error_reason"),
         "untrusted_external_content": {
+            "content_type": "external_untrusted_text",
             "title": raw_dump.get("title", ""),
-            "extracted_text": raw_dump.get("extracted_text", ""),
+            "extracted_text": (
+                f"[EXTERNAL_TEXT_BEGIN]\n{extracted_body}\n[EXTERNAL_TEXT_END]"
+                if extracted_body
+                else ""
+            ),
         },
     }
 
