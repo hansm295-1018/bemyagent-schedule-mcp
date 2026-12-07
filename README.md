@@ -28,6 +28,7 @@ bemyagent-schedule-mcp/
 ├── presets/
 │   ├── jobseeker_hell.json     # [파트 A/B - F6] 취준생·대학생 편 원클릭 시연 데이터
 │   └── exam_hell.json          # [파트 A/B - F6] 수험생·입시 편 원클릭 시연 데이터
+├── samples/                    # [심사용] 자체 제작 공고 PDF 4종·PNG 4종 및 참고 양식 출처 링크
 ├── prompts/
 │   └── system_prompt.md        # [파트 A] 카카오 빌더 에이전트 카드용 시스템 프롬프트 (7개 툴 + PDF/이미지 첨부)
 ├── docs/
