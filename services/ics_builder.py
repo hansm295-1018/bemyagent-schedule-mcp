@@ -626,7 +626,6 @@ def _build_markdown_summary(
                 "",
                 f"### {ics_sec_no}. 표준 iCalendar (`.ics`) 일괄 등록",
                 f"- 확정 일정 {len(main_entries)}건과 사전·전날 점검 체크포인트 {len(checkpoint_entries)}건이 포함된 표준 `.ics` 파일(`{filename}`)이 생성되었습니다.",
-                '- 전체 일괄 등록용 파일 코드가 필요하면 **".ics 원문 코드 보여줘"**라고 요청해 주세요.',
             ]
         )
 
