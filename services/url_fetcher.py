@@ -27,8 +27,8 @@ BLOCKED_HOSTNAMES = frozenset({"localhost", "ip6-localhost", "ip6-loopback"})
 BLOCKED_HOST_SUFFIXES = (".local", ".internal", ".localhost", ".lan")
 
 DEFAULT_FALLBACK_GUIDE = (
-    "해당 URL은 로그인·보안 차단 또는 동적 렌더링 페이지여서 자동 추출이 제한되었습니다. "
-    "공고문 본문을 복사해 붙여넣거나 PDF 파일로 첨부해 주시면 동일하게 분석해 드립니다."
+    "자동 추출 제한 사유: 로그인 필요, 보안 차단 또는 동적 렌더링(JavaScript) 페이지. "
+    "지원되는 대체 입력 형식: 공고문 원문 텍스트 또는 모집요강 PDF 파일 첨부."
 )
 
 
@@ -257,8 +257,8 @@ def fetch_announcement_page(
             final_url=final_url,
             ok=False,
             status_code=resp.status_code,
-            error_reason="PDF 또는 바이너리 파일 링크입니다.",
-            fallback_guide="해당 PDF 파일을 채팅 첨부 기능으로 직접 올려주시거나 주요 일정 텍스트를 붙여넣어 주세요.",
+            error_reason="PDF 또는 바이너리 파일 링크는 URL 파서로 직접 처리되지 않습니다.",
+            fallback_guide="지원되는 대체 입력 형식: PDF 파일 직접 첨부 또는 공고 일정 원문 텍스트.",
         )
 
     decoded = raw_bytes.decode(resp.encoding or "utf-8", errors="replace")
@@ -352,8 +352,7 @@ def fetch_ics_url(
                     raw_bytes = b"".join(chunks)
     except Exception as exc:  # noqa: BLE001
         raise ValueError(
-            f"캘린더(.ics) URL을 가져오지 못했습니다({type(exc).__name__}). "
-            "캘린더에서 .ics 파일을 내보내 텍스트로 붙여넣어 주세요."
+            f"캘린더(.ics) URL 조회 실패({type(exc).__name__}): 네트워크 오류 또는 접근 제한."
         ) from exc
 
     if final_url != cleaned_url:
@@ -363,20 +362,17 @@ def fetch_ics_url(
 
     if status_code != 200:
         raise ValueError(
-            f"캘린더 URL이 HTTP {status_code}를 반환했습니다. "
-            "공개/비공개 iCal 주소를 확인하거나 .ics 텍스트를 직접 붙여넣어 주세요."
+            f"캘린더 URL 조회 실패: HTTP {status_code} 응답."
         )
 
     if len(raw_bytes) > MAX_ICS_FEED_BYTES:
         raise ValueError(
-            "캘린더(.ics) 파일 크기가 2MB 상한을 초과했습니다. "
-            "해당 기간 일정만 내보낸 .ics 텍스트를 붙여넣어 주세요."
+            "캘린더(.ics) 파일 크기 제한(2MB) 초과."
         )
 
     decoded = raw_bytes.decode(encoding, errors="replace").strip()
     if "BEGIN:VCALENDAR" not in decoded:
         raise ValueError(
-            "가져온 URL 응답이 표준 iCalendar(.ics) 형식이 아닙니다. "
-            "구글/애플 캘린더 설정의 'iCal 형식 주소(.ics)'를 입력해 주세요."
+            "유효하지 않은 iCalendar(.ics) 형식: 응답에 BEGIN:VCALENDAR 헤더가 없습니다."
         )
     return decoded
