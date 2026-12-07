@@ -258,7 +258,6 @@ def recommend_basecamp_areas(
         )
     if savings_note:
         md_lines.append(f"- {savings_note}")
-    md_lines.append('- 원하는 역으로 출발지를 바꿔 정밀 재계산하려면 **"출발지 OOO역으로 바꿔줘"**라고 입력하세요.')
 
     return {
         "available": True,
