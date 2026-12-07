@@ -245,3 +245,43 @@ def test_planner_no_conflict_returns_single_clean_plan_a() -> None:
     assert result.plan_a.applied_levers == []
     assert result.plan_b is None
     assert result.is_tie is False
+
+
+def test_conflict_tbd_pair_window_overlap() -> None:
+    """두 미확정(TBD) 일정의 추정 기간이 겹치면 교차 구간으로 TBD_POTENTIAL_OVERLAP 경고가 생성되어야 한다."""
+    events = [
+        Event(
+            event_id="TBD_NMC",
+            title="국립중앙의료원 최종면접",
+            category="FIXED_EVENT",
+            event_subtype="interview",
+            is_tbd=True,
+            tbd_window_start="2026-12-28",
+            tbd_window_end="2027-01-08",
+        ),
+        Event(
+            event_id="TBD_KCMF",
+            title="시청자미디어재단 최종면접",
+            category="FIXED_EVENT",
+            event_subtype="interview",
+            is_tbd=True,
+            tbd_window_start="2026-12-28",
+            tbd_window_end="2026-12-30",
+        ),
+        Event(
+            event_id="TBD_LATER",
+            title="2월 면접",
+            category="FIXED_EVENT",
+            event_subtype="interview",
+            is_tbd=True,
+            tbd_window_start="2027-02-16",
+            tbd_window_end="2027-02-19",
+        ),
+    ]
+
+    report = diagnose_conflicts(session_id="tbd_pairs", events=events, travel_legs=[])
+    pair_warnings = [c for c in report.conflicts if c.reason_code == "TBD_POTENTIAL_OVERLAP"]
+    assert len(pair_warnings) == 1
+    assert pair_warnings[0].severity == "WARNING"
+    assert pair_warnings[0].date_key == "2026-12-28~2026-12-30"
+    assert set(pair_warnings[0].event_ids) == {"TBD_NMC", "TBD_KCMF"}
