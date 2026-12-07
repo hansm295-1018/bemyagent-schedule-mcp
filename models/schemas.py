@@ -331,7 +331,7 @@ class EventInput(BaseModel):
     )
     entry_deadline: Optional[str] = Field(
         default=None,
-        description="명시된 입실마감 시각 ISO 8601 KST (공고문에 '08:30 입실 마감' 등이 있으면 반드시 추출)",
+        description="입실마감 시각 ISO 8601 KST (예: 2026-12-19T08:30:00)",
     )
     location: Optional[str] = Field(
         default=None,
@@ -371,7 +371,7 @@ class EventInput(BaseModel):
     )
     alternative_slots: Optional[list[AlternativeSlotInput]] = Field(
         default=None,
-        description="회차 변경 가능 시 대체 회차 목록 (공고문에 2회차·오후반 등이 있으면 반드시 추출)",
+        description="회차 변경이 가능한 경우 선택 가능한 대체 회차 목록",
     )
     tbd_window_start: Optional[str] = Field(
         default=None,
@@ -383,7 +383,7 @@ class EventInput(BaseModel):
     )
     cost_krw: Optional[int | str] = Field(
         default=None,
-        description="응시료·취소 수수료 등 금액(원, 공고문에 금액이 있으면 반드시 추출)",
+        description="응시료·취소 수수료 등 금액(원 단위 정수)",
     )
 
 
