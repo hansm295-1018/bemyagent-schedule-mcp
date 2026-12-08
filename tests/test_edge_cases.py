@@ -347,3 +347,73 @@ def test_alternative_slot_and_entry_deadline_cost_backup_extraction(
     lever_types = {lv["lever_type"] for lv in opt["plan_a"]["applied_levers"]}
     assert "CHANGE_ROUND" in lever_types
     assert "MOVE_FLEXIBLE_EVENT" in lever_types
+
+
+def test_preset_default_scores_and_auto_optimize_on_direct_briefing_and_ics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """프리셋 기본 중요도가 누락 없이 유지되고, optimize 생략 후 바로 브리핑/.ics 호출 시에도 자동 최적화되어야 한다."""
+    from main import (
+        generate_dday_briefing,
+        generate_ics_output,
+        load_preset_scenario,
+    )
+
+    clear_all_sessions()
+    isolated_map = MapService(api_key="", odsay_api_key="", cache=TravelCache(":memory:"))
+    monkeypatch.setattr(map_api_module, "_DEFAULT_SERVICE", isolated_map)
+
+    # 1) importance_scores 생략해도 기본 35점 유지
+    loaded = load_preset_scenario("jobseeker_hell", session_id="preset_default_sc", run_diagnosis=True)
+    opt = optimize_schedule_plan(session_id=loaded["session_id"])
+    assert opt["plan_a"]["total_importance_score"] == 35
+    assert len(opt["plan_a"]["selected_event_ids"]) == 9
+
+    # 2) optimize_schedule_plan을 거치지 않고 바로 generate_dday_briefing / generate_ics_output 호출 시 자동 최적화
+    loaded2 = load_preset_scenario("jobseeker_hell", session_id="direct_brief_sess", run_diagnosis=True)
+    brief = generate_dday_briefing(session_id=loaded2["session_id"], plan_choice="Plan A")
+    assert brief["cost_summary"]["applied_taxi_cost_krw"] > 0
+    assert "회차 변경" in brief["markdown_summary"] or "조율" in brief["markdown_summary"]
+
+    ics = generate_ics_output(session_id=loaded2["session_id"], plan_choice="Plan A", include_raw_ics=True)
+    assert "15:30" in ics["markdown_summary"]
+
+
+def test_odsay_null_and_negative_metrics_do_not_crash_parser() -> None:
+    """ODsay 응답에 -1 또는 null 지표가 섞여 있어도 TypeError/ValidationError 없이 안전 정규화되어야 한다."""
+    from services.map_api import parse_odsay_best_path
+
+    nasty_payload = {
+        "result": {
+            "path": [
+                {
+                    "info": {
+                        "totalTime": 42,
+                        "payment": -1,
+                        "busTransitCount": None,
+                        "subwayTransitCount": 1,
+                        "totalWalk": None,
+                    },
+                    "subPath": [
+                        {"trafficType": 3, "sectionTime": 6, "distance": -5},
+                        {
+                            "trafficType": 1,
+                            "sectionTime": None,
+                            "distance": 3200,
+                            "stationCount": -1,
+                            "startName": "안암",
+                            "endName": "신당",
+                            "lane": [{"name": "수도권 6호선"}],
+                        },
+                    ],
+                }
+            ]
+        }
+    }
+    parsed = parse_odsay_best_path(nasty_payload)
+    assert parsed is not None
+    assert parsed.transit_minutes == 42
+    assert parsed.transit_fare_krw is None
+    assert len(parsed.transit_steps) == 2
+    assert parsed.transit_steps[0].distance_m == 0
+    assert parsed.transit_steps[1].station_count == 0

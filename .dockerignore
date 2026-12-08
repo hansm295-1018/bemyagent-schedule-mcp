@@ -28,3 +28,4 @@ cache/
 # Dev/test only files not required in runtime image
 tests/
 docs/
+samples/

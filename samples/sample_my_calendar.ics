@@ -1,0 +1,30 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Team Godeokfam//AIO Callender Judge Sample//KO
+CALSCALE:GREGORIAN
+X-WR-TIMEZONE:Asia/Seoul
+BEGIN:VEVENT
+UID:sample-existing-20261216-meeting@godeokfam
+DTSTART;TZID=Asia/Seoul:20261216T153000
+DTEND;TZID=Asia/Seoul:20261216T173000
+SUMMARY:기존 일정: 팀 프로젝트 주간 회의 (시간 조정 가능)
+LOCATION:서울특별시 강남구 강남대로 396 (강남역)
+DESCRIPTION:팀원 합의 시 2시간~3시간 저녁으로 이동 가능 (유연 일정)
+END:VEVENT
+BEGIN:VEVENT
+UID:sample-existing-20261219-study@godeokfam
+DTSTART;TZID=Asia/Seoul:20261219T143000
+DTEND;TZID=Asia/Seoul:20261219T163000
+SUMMARY:기존 일정: 취업 면접 스터디 (시간 조정 가능)
+LOCATION:서울특별시 강남구 테헤란로 152 (역삼·강남역)
+DESCRIPTION:스터디원 조율 시 저녁 18:30 이후로 3시간 조정 가능 (유연 일정)
+END:VEVENT
+BEGIN:VEVENT
+UID:sample-existing-20261220-dinner@godeokfam
+DTSTART;TZID=Asia/Seoul:20261220T190000
+DTEND;TZID=Asia/Seoul:20261220T203000
+SUMMARY:기존 일정: 가족 저녁 식사 (고정)
+LOCATION:서울특별시 서대문구 신촌로 90 (신촌역)
+DESCRIPTION:시간 변경 불가 개인 고정 약속
+END:VEVENT
+END:VCALENDAR

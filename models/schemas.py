@@ -749,6 +749,22 @@ class TransitStep(BaseModel):
     distance_m: int = Field(default=0, ge=0, description="구간 거리(m)")
     duration_minutes: int = Field(default=0, ge=0, description="구간 소요시간(분)")
 
+    @field_validator("station_count", mode="before")
+    @classmethod
+    def sanitize_negative_station_count(cls, v: Any) -> Any:
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v < 0:
+            return None
+        return v
+
+    @field_validator("distance_m", "duration_minutes", mode="before")
+    @classmethod
+    def clamp_negative_step_metrics(cls, v: Any) -> Any:
+        if v is None:
+            return 0
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v < 0:
+            return 0
+        return v
+
 
 class TravelEstimate(BaseModel):
     """두 지점 간 이동시간(대중교통 상세 경로 + 택시 + 카카오맵 링크) 계산 결과."""
