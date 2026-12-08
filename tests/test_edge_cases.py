@@ -417,3 +417,49 @@ def test_odsay_null_and_negative_metrics_do_not_crash_parser() -> None:
     assert len(parsed.transit_steps) == 2
     assert parsed.transit_steps[0].distance_m == 0
     assert parsed.transit_steps[1].station_count == 0
+
+
+def test_official_exam_interview_rejects_hallucinated_is_flexible_and_inherits_alt_entry_deadline() -> None:
+    """LLM이 공식 시험·면접에 실수로 is_flexible=True를 넣어도 고정 일정으로 강제되고, 대체 회차가 입실 리드타임을 상속해야 한다."""
+    exam = Event.model_validate(
+        {
+            "title": "빅데이터분석사 특별필기시험",
+            "event_subtype": "exam",
+            "start_time": "2026-12-20T10:00:00",
+            "end_time": "2026-12-20T11:30:00",
+            "entry_deadline": "2026-12-20T09:40:00",
+            "location": "코엑스",
+            "is_flexible": True,
+        }
+    )
+    assert exam.is_flexible is False
+
+    interview = Event.model_validate(
+        {
+            "title": "한국미래과학기술원 1차 면접",
+            "event_subtype": "interview",
+            "start_time": "2026-12-19T11:45:00",
+            "end_time": "2026-12-19T13:00:00",
+            "entry_deadline": "2026-12-19T11:25:00",
+            "location": "서울특별시 서대문구 연세로 50",
+            "is_flexible": True,
+            "alternative_slots": [
+                {"slot_id": "ROUND_2", "label": "2회차 오후반", "start": "15:30", "end": "16:45"}
+            ],
+        }
+    )
+    assert interview.is_flexible is False
+    assert interview.alternative_slots[0].entry_deadline == datetime(2026, 12, 19, 15, 10, tzinfo=KST)
+
+    # 개인 미팅·스터디의 is_flexible=True는 그대로 유지
+    study = Event.model_validate(
+        {
+            "title": "취업 면접 스터디",
+            "event_subtype": "meeting",
+            "start_time": "2026-12-19T14:30:00",
+            "end_time": "2026-12-19T16:30:00",
+            "location": "강남역",
+            "is_flexible": True,
+        }
+    )
+    assert study.is_flexible is True
