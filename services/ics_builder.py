@@ -573,9 +573,13 @@ def _build_markdown_summary(
 ) -> str:
     """빌더 채팅 UI에서 바로 확인·클릭·복사할 수 있는 최종 마크다운 출력 조립."""
     link_by_id = {link.event_id: link.url for link in gcal_links}
+    tbd_note = f" *(미확정 TBD {len(tbd_events)}건 별도 보류)*" if tbd_events else ""
     lines: list[str] = [
         f"## 확정 일정 캘린더 출력 ({plan_label})",
-        f"- 확정 본 일정: **{len(main_entries)}건** / 자동 체크포인트(D-7·3·1 + 전날 22:00 점검): **{len(checkpoint_entries)}건**",
+        (
+            f"- 확정 본 일정: **{len(main_entries)}건**{tbd_note} / "
+            f"자동 체크포인트(D-7·3·1 + 전날 22:00 점검): **{len(checkpoint_entries)}건**"
+        ),
         "",
         "### 1. 확정 일정 및 구글 캘린더 원클릭 등록",
         "| 일시 (KST) | 일정명 | 권장 출발 | 구글 캘린더 |",

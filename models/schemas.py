@@ -148,7 +148,50 @@ _FALSE_TOKENS: set[str] = {
     "고정일정",
     "고정 일정",
 }
-_ONLINE_LOCATION_TOKENS: tuple[str, ...] = ("온라인", "online", "비대면", "zoom", "화상", "웹 제출")
+_ONLINE_LOCATION_TOKENS: tuple[str, ...] = (
+    "온라인",
+    "online",
+    "비대면",
+    "zoom",
+    "화상",
+    "웹 제출",
+    "홈페이지",
+    "포털",
+    "웹사이트",
+    "인터넷",
+    "개별 조회",
+    "개별조회",
+    "모바일",
+    "portal",
+)
+_ONLINE_RESULT_TITLE_TOKENS: tuple[str, ...] = (
+    "합격자 발표",
+    "합격 발표",
+    "서류 발표",
+    "최종 발표",
+    "결과 발표",
+    "유의사항 공개",
+    "고사장 공개",
+    "고사장 발표",
+)
+_PHYSICAL_VENUE_TOKENS: tuple[str, ...] = (
+    "오프라인",
+    "캠퍼스",
+    "대학교",
+    "대학",
+    "타워",
+    "빌딩",
+    "컨벤션",
+    "코엑스",
+    "고사장",
+    "강당",
+    "회의실",
+    "면접장",
+    "본원",
+    "본사",
+    "청사",
+    "센터",
+)
 
 
 def _coerce_bool_value(value: Any, default: bool = False) -> bool:
@@ -183,13 +226,15 @@ def _combine_date_and_hhmm(date_val: Any, time_val: Any) -> Any:
 
 def _infer_event_subtype(raw_hint: str, title: str, category: str) -> str:
     combined = f"{raw_hint} {title}".lower()
+    if any(tok in combined for tok in _ONLINE_RESULT_TITLE_TOKENS):
+        return "checkpoint"
     if category == "DEADLINE":
         return "deadline"
     if category == "CHECKPOINT":
         return "checkpoint"
     if any(k in combined for k in ("exam", "시험", "필기", "논술", "코딩테스트", "코테", "자격증", "고사")):
         return "exam"
-    if any(k in combined for k in ("interview", "면접", "발표", "pt")):
+    if any(k in combined for k in ("interview", "면접", "pt")):
         return "interview"
     if any(k in combined for k in ("meeting", "회의", "미팅", "스터디", "세미나", "상담")):
         return "meeting"
@@ -626,14 +671,22 @@ class Event(BaseModel):
             data["is_tbd"] = _coerce_bool_value(data["is_tbd"], default=False)
         else:
             data["is_tbd"] = False
+        title_str = str(data.get("title") or "").strip()
+        loc_str = str(data.get("location") or "").strip().lower()
         explicit_online = data.get("is_online")
         if explicit_online is not None:
             data["is_online"] = _coerce_bool_value(explicit_online, default=False)
         else:
-            loc_str = str(data.get("location") or "").strip().lower()
-            data["is_online"] = bool(
-                loc_str and any(tok in loc_str for tok in _ONLINE_LOCATION_TOKENS)
+            has_online_loc = bool(loc_str and any(tok in loc_str for tok in _ONLINE_LOCATION_TOKENS))
+            is_result_notice = any(tok in title_str for tok in _ONLINE_RESULT_TITLE_TOKENS)
+            has_physical_loc = bool(
+                loc_str
+                and (
+                    any(tok in loc_str for tok in _PHYSICAL_VENUE_TOKENS)
+                    or re.search(r"(?:시|구|동|로|길|역)\b|\d+층", loc_str)
+                )
             )
+            data["is_online"] = bool(has_online_loc or (is_result_notice and not has_physical_loc))
 
         # category 자유 문자열/누락 자동 정규화
         raw_cat = str(data.get("category") or "").strip()
@@ -644,7 +697,9 @@ class Event(BaseModel):
             lower_cat = raw_cat.lower()
             if any(k in lower_cat for k in ("deadline", "마감", "제출", "접수")):
                 canonical_cat = "DEADLINE"
-            elif any(k in lower_cat for k in ("checkpoint", "체크포인트")):
+            elif any(k in lower_cat for k in ("checkpoint", "체크포인트")) or any(
+                tok in title_str for tok in _ONLINE_RESULT_TITLE_TOKENS
+            ):
                 canonical_cat = "CHECKPOINT"
             else:
                 canonical_cat = "FIXED_EVENT"
@@ -658,8 +713,9 @@ class Event(BaseModel):
 
         # event_subtype 누락 또는 비표준 문자열 자동 추론
         raw_sub = str(data.get("event_subtype") or "").strip().lower()
-        title_str = str(data.get("title") or "").strip()
-        if raw_sub in _VALID_SUBTYPES:
+        if raw_sub in _VALID_SUBTYPES and not (
+            raw_sub == "interview" and any(tok in title_str for tok in _ONLINE_RESULT_TITLE_TOKENS)
+        ):
             data["event_subtype"] = raw_sub
         else:
             data["event_subtype"] = _infer_event_subtype(
@@ -705,8 +761,11 @@ class Event(BaseModel):
         if self.tbd_window_start and self.tbd_window_end:
             if self.tbd_window_end < self.tbd_window_start:
                 raise ValueError(f"Event '{self.event_id}' tbd_window_end < tbd_window_start")
-        # DEADLINE/CHECKPOINT이면서 location이 없으면 온라인으로 처리
-        if self.category in ("DEADLINE", "CHECKPOINT") and not self.location:
+        # DEADLINE/CHECKPOINT이면서 물리적 주소가 아니면 온라인으로 처리
+        if self.category in ("DEADLINE", "CHECKPOINT") and (
+            not self.location
+            or any(tok in self.location.lower() for tok in _ONLINE_LOCATION_TOKENS)
+        ):
             self.is_online = True
         # LLM이 entry_deadline·cost_krw 필드를 누락해도 notes/citation에 명시돼 있으면 결정론적 백업 복원
         combined_text = f"{self.citation} {self.notes}".strip()

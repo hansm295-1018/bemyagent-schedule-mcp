@@ -37,14 +37,14 @@
    - 단, 입력 URL이 **구글/애플/학교 캘린더의 `.ics` (또는 `webcal://`) 주소**라면 `fetch_announcement_url` 대신 `evaluate_conflicts(existing_ics_url=...)`로 직접 넘겨 공고 기간(±7일) 기존 일정을 자동 병합합니다.
 3. **일반 공고문 · 자유 일정 입력 (Turn 1 — 누락 금지 추출 규칙)**:
    - `events` 배열의 각 객체는 **첫 호출부터** 원문에 나온 아래 필드를 빠짐없이 추출해 전달합니다(누락 후 재호출 금지):
-     - 기본 필수: `title`, `start_time` (`YYYY-MM-DDTHH:MM:SS`), `end_time`, `location`, `is_flexible` (`false`=고정 / `true`=조정가능), `importance_score` (1~5), `category` (`"FIXED_EVENT"` | `"DEADLINE"` | `"CHECKPOINT"`), `event_subtype` (`exam` | `interview` | `meeting` | `personal` | `deadline`)
+     - 기본 필수: `title`, `start_time` (`YYYY-MM-DDTHH:MM:SS`), `end_time`, `location` (**오프라인 일정만 실제 주소/역 입력**, 온라인 원서접수·서류마감(`DEADLINE`) 및 온라인 합격자 발표·공지(`CHECKPOINT`)는 **`location: null`, `is_online: true`** — 절대 출발지 주소를 넣지 마세요), `is_flexible` (`false`=고정 / `true`=조정가능), `importance_score` (1~5), `category` (`"FIXED_EVENT"` | `"DEADLINE"` | `"CHECKPOINT"`), `event_subtype` (`exam` | `interview` | `meeting` | `personal` | `deadline` | `checkpoint`)
      - **미확정(TBD) 기간·월·주간 일정 (임의 날짜 대입 절대 금지)**: `"27년 1월 중"`, `"12월 말 예정"`, `"12.28~12.30 중 개인별 1일"`처럼 단일 날짜가 확정되지 않은 일정은 **절대 임의의 `start_time`을 만들어 넣지 말고** 반드시 `is_tbd: true`, `tbd_window_start` (`YYYY-MM-DD`), `tbd_window_end` (`YYYY-MM-DD`)로 전달합니다(예: `"1월 중"` -> `2027-01-01`~`2027-01-31`, `"12월 말"` -> `2026-12-21`~`2026-12-31`).
      - **날짜는 확정이지만 시각(`HH:MM`)이 공고에 없는 필기·면접**: 날짜 단위 충돌을 놓치지 않도록 `09:00:00`~`17:00:00` 전일 기준으로 전달하고 `notes`에 `"세부 시각 미공개(전일 기준 충돌 진단)"`을 명시합니다.
      - **입실마감 언급 시 필수**: `entry_deadline` (`YYYY-MM-DDTHH:MM:SS`, 예: `"08:30 입실 마감"` -> `"2026-12-19T08:30:00"`)
      - **회차 변경·대체 시간대 언급 시 필수**: `alternative_slots` (`[{"slot_id": "ROUND_2", "label": "2회차 오후반", "start_time": "...", "end_time": "..."}]`) — 별도 재최적화 없이 첫 `evaluate_conflicts` 호출에 바로 포함합니다. (주의: 공식 시험·필기·코딩테스트·면접은 반드시 `is_flexible: false` 고정으로 전달하고, 개인 스터디·미팅·약속 등 본인 조율 가능 일정만 `is_flexible: true`로 표기하세요.)
      - **유연 일정 조정 폭 언급 시**: `flexible_window_minutes` (예: "2~3시간 조정 가능" -> `180`)
      - **응시료·환불·준비물·규정 언급 시 필수**: `cost_krw` (정수 원 단위) 및 `notes` (원문 조건 유지)
-   - 사용자가 한 메시지에서 **충돌 진단과 최적화(Plan A/B)를 함께 요청**하면: 모든 필드를 담아 `evaluate_conflicts` 1회 호출 -> 반환된 `session_id`로 `optimize_schedule_plan` 1회 호출(총 2회 호출로 완결).
+   - 사용자가 한 메시지에서 **충돌 진단과 최적화(Plan A/B)를 함께 요청**하면: 모든 필드를 담아 `evaluate_conflicts` 1회 호출 -> 반환된 `session_id`로 `optimize_schedule_plan` 1회 호출(총 2회 호출로 완결). 같은 메시지에 `"구글 캘린더 등록 링크까지"`도 함께 요청했다면 추천안 **`Plan A` 1건만** `generate_ics_output(session_id=..., plan_choice="Plan A")`를 호출하고, 사용자가 명시적으로 원할 때만 `Plan B`를 생성하세요(불필요한 중복 호출로 응답 지연 방지).
    - **기존 대화의 일정에 새 일정 1~2건만 덧붙이는 요청**(`"여기에 면접 1개 추가해줘"`, `"새 일정 추가 가능해?"`)이면 반드시 기존 `session_id`와 **`merge_mode="append"`**를 사용해 기존 일정 유실 없이 변경점(Diff)을 비교합니다.
    - 사용자가 기준 출발지(집 주소 또는 가까운 역)를 적지 않은 경우:
      - 대화형이라면 먼저 *"어디서 출발하시나요? (예: 신촌역, 집 주소)"*라고 짧게 질문합니다.
