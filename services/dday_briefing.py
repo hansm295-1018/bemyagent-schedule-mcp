@@ -56,7 +56,13 @@ RULE_PATTERNS: tuple[tuple[str, str], ...] = (
     ("포털 신청", "사전 포털 신청(회차 변경·접수 등) 기한 준수 필수"),
 )
 
-_DAYS_BEFORE_RE = re.compile(r"([^\n,.]*?(\d{1,2})\s*일\s*전(?:까지)[^\n,.]*)")
+_DAYS_BEFORE_RE = re.compile(
+    r"([^\n,.]*?(\d{1,2})\s*일\s*전(?:\s*\([^)]*\))?(?:\s*(?:까지|이내))?[^\n,.]*)"
+)
+_EXPLICIT_DATE_RE = re.compile(
+    r"(?:(?P<y>202\d)\s*[년./-]\s*)?(?P<m>\d{1,2})\s*(?:월\s*|[./-])\s*(?P<d>\d{1,2})\s*일?"
+)
+_REFUND_NEGATION_TOKENS: tuple[str, ...] = ("환불 불가", "환불이 불가", "환불 안", "반환 불가", "반환하지 않")
 
 
 def _ensure_kst(dt: datetime) -> datetime:
@@ -88,18 +94,36 @@ def extract_checklist_items(text: str) -> list[str]:
     return found
 
 
+def _infer_cutoff_year(month: int, day: int, event_date: date) -> Optional[date]:
+    """연도가 생략된 MM/DD 문구를 기준 시험일(`event_date`) 기준으로 안전하게 `date`로 변환."""
+    year = event_date.year - 1 if month > event_date.month else event_date.year
+    try:
+        cand = date(year, month, day)
+    except ValueError:
+        return None
+    if cand > event_date:
+        try:
+            return date(year - 1, month, day)
+        except ValueError:
+            return None
+    return cand
+
+
 def extract_days_before_deadlines(
     text: str,
     event_date: date,
 ) -> list[tuple[date, AuditAlertType, str]]:
-    """'시험 5일 전까지', '3일 전까지' 같은 사전 마감 문구에서 정확한 KST 마감일을 산출."""
+    """'시험 5일 전까지', '3일 전(12/17)까지', '12/17 23:59까지 전액 환불' 등에서 정확한 KST 마감일을 산출."""
     if not text:
         return []
     results: list[tuple[date, AuditAlertType, str]] = []
     seen: set[tuple[date, str]] = set()
 
+    # 1) 상대 기한('N일 전') 파싱 (명시적 날짜 괄호 여부와 무관하게 결정론적 산출)
     for match in _DAYS_BEFORE_RE.finditer(text):
         snippet = match.group(1).strip()
+        if not any(tok in snippet for tok in ("환불", "취소", "변경", "신청")):
+            continue
         days = int(match.group(2))
         if days <= 0 or days > 90:
             continue
@@ -113,6 +137,35 @@ def extract_days_before_deadlines(
         if key not in seen:
             seen.add(key)
             results.append((cutoff, alert_type, snippet))
+
+    # 2) 절대 날짜 환불 마감 파싱 (예: "12/17 23:59까지 전액 환불" — "환불 불가" 문장 제외)
+    if not any(at == "REFUND_DEADLINE" for _d, at, _s in results):
+        for clause in re.split(r"[\n,;]+|(?<!\d)\.(?!\d)", text):
+            c = clause.strip()
+            if not c or not any(tok in c for tok in ("환불", "취소")):
+                continue
+            if any(neg in c for neg in _REFUND_NEGATION_TOKENS) and "까지" not in c:
+                continue
+            for dm in _EXPLICIT_DATE_RE.finditer(c):
+                y_raw, m_raw, d_raw = dm.group("y"), int(dm.group("m")), int(dm.group("d"))
+                if not (1 <= m_raw <= 12 and 1 <= d_raw <= 31):
+                    continue
+                if y_raw:
+                    try:
+                        cutoff = date(int(y_raw), m_raw, d_raw)
+                    except ValueError:
+                        continue
+                else:
+                    cutoff_opt = _infer_cutoff_year(m_raw, d_raw, event_date)
+                    if cutoff_opt is None:
+                        continue
+                    cutoff = cutoff_opt
+                if cutoff <= event_date and (event_date - cutoff).days <= 90:
+                    key = (cutoff, c)
+                    if key not in seen:
+                        seen.add(key)
+                        results.append((cutoff, "REFUND_DEADLINE", c))
+                    break
     return results
 
 

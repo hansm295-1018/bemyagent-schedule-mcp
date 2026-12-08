@@ -463,3 +463,47 @@ def test_official_exam_interview_rejects_hallucinated_is_flexible_and_inherits_a
         }
     )
     assert study.is_flexible is True
+
+
+def test_explicit_refund_date_and_online_result_announcement_classification() -> None:
+    """'12/17 23:59까지 전액 환불' 날짜 추출 및 '합격자 발표' 온라인 체크포인트 자동 분류를 검증한다."""
+    from datetime import date
+    from services.dday_briefing import extract_days_before_deadlines
+    from services.ics_builder import build_refund_checkpoint_entries
+
+    # 1) 명시적 날짜(MM/DD) + 부정 문구("환불 불가") 혼재 시 정확한 환불 마감(12/17) 추출
+    ev_bda = Event.model_validate(
+        {
+            "event_id": "EVT_BDA",
+            "title": "빅데이터분석사 특별필기시험",
+            "category": "FIXED_EVENT",
+            "event_subtype": "exam",
+            "start_time": "2026-12-20T10:00:00",
+            "end_time": "2026-12-20T11:30:00",
+            "location": "코엑스",
+            "cost_krw": 50000,
+            "notes": "응시료 50,000원, 12/17 23:59까지 전액 환불, 12/18 이후 환불 불가",
+        }
+    )
+    entries = build_refund_checkpoint_entries([ev_bda])
+    assert len(entries) == 1
+    assert entries[0].start_time.date() == date(2026, 12, 17)
+
+    # 2) '시험 3일 전(12/17)까지' 형태도 정확히 12/17 추출
+    paren = extract_days_before_deadlines(
+        "시험 3일 전(12/17)까지 전액 환불 가능",
+        event_date=date(2026, 12, 20),
+    )
+    assert any(d == date(2026, 12, 17) and t == "REFUND_DEADLINE" for d, t, _ in paren)
+
+    # 3) 온라인 합격자 발표는 오프라인 interview가 아니라 온라인 checkpoint로 분류
+    notice = Event.model_validate(
+        {
+            "title": "한강대 1단계 합격자 발표",
+            "start_time": "2026-12-24T14:00:00",
+            "location": "입학처 홈페이지 개별 조회",
+        }
+    )
+    assert notice.is_online is True
+    assert notice.category == "CHECKPOINT"
+    assert notice.event_subtype == "checkpoint"
