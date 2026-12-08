@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 import re
 import sqlite3
+import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -400,16 +401,53 @@ class TravelCache:
     """지오코딩 및 택시/거리 결과를 저장하는 스레드 안전 SQLite 캐시."""
 
     def __init__(self, db_path: str | Path) -> None:
-        self._db_path = str(db_path)
+        raw_path = str(db_path)
+        self._db_path = raw_path
         self._lock = Lock()
         self._memory_conn: Optional[sqlite3.Connection] = None
 
-        if self._db_path != ":memory:":
-            Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
-        else:
-            self._memory_conn = sqlite3.connect(":memory:", check_same_thread=False)
+        candidates = (
+            [":memory:"]
+            if raw_path == ":memory:"
+            else [
+                raw_path,
+                str(
+                    Path(tempfile.gettempdir())
+                    / "bemyagent_mcp"
+                    / (Path(raw_path).name or "travel_cache.sqlite3")
+                ),
+                ":memory:",
+            ]
+        )
 
-        self._init_schema()
+        last_err: Optional[Exception] = None
+        for cand in candidates:
+            try:
+                self._db_path = cand
+                if cand == ":memory:":
+                    self._memory_conn = sqlite3.connect(":memory:", check_same_thread=False)
+                else:
+                    self._memory_conn = None
+                    Path(cand).parent.mkdir(parents=True, exist_ok=True)
+                self._init_schema()
+                if cand != raw_path:
+                    logger.warning(
+                        "TravelCache path '%s' unavailable (%s); fell back to '%s'",
+                        raw_path,
+                        last_err,
+                        cand,
+                    )
+                return
+            except (OSError, sqlite3.Error) as exc:
+                last_err = exc
+                if self._memory_conn is not None:
+                    try:
+                        self._memory_conn.close()
+                    except sqlite3.Error:
+                        pass
+                    self._memory_conn = None
+
+        raise RuntimeError(f"TravelCache initialization failed: {last_err}")
 
     def _connect(self) -> sqlite3.Connection:
         if self._memory_conn is not None:
