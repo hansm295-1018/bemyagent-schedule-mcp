@@ -723,6 +723,31 @@ class Event(BaseModel):
             inferred_cost = _extract_cost_krw_from_text(combined_text)
             if inferred_cost is not None:
                 self.cost_krw = inferred_cost
+
+        # 공식 시험·면접(exam/interview)은 주최 측 고정 일정이므로 명시적 유연 조율 표현이 없으면
+        # LLM이 실수로 is_flexible=True를 넘겨 임의 시각(예: 국가시험 08:00)으로 이동하는 현상 차단
+        if self.is_flexible and self.event_subtype in ("exam", "interview"):
+            flex_hints = ("조정 가능", "늦추기 가능", "앞당기기 가능", "시간 조정", "시간 조율", "유연 일정")
+            full_hint_text = f"{self.title} {combined_text}"
+            if not any(tok in full_hint_text for tok in flex_hints):
+                self.is_flexible = False
+
+        # 본 일정에 명시적 입실 마감(예: 시작 20분 전)이 있고 대체 회차에 entry_deadline이 누락된 경우
+        # 동일한 입실 리드 타임을 결정론적으로 상속해 2회차 권장 출발 시각 재현성 보장
+        if (
+            self.start_time is not None
+            and self.entry_deadline is not None
+            and self.entry_deadline <= self.start_time
+            and self.alternative_slots
+        ):
+            lead_delta = self.start_time - self.entry_deadline
+            if timedelta(0) < lead_delta <= timedelta(hours=2):
+                self.alternative_slots = [
+                    slot.model_copy(update={"entry_deadline": slot.start_time - lead_delta})
+                    if slot.entry_deadline is None
+                    else slot
+                    for slot in self.alternative_slots
+                ]
         return self
 
 
