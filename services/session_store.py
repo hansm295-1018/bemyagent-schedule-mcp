@@ -8,12 +8,16 @@ SQLite(`cache/sessions.sqlite3`)에 영속 저장하며, TTL(기본 72시간) �
 
 from __future__ import annotations
 
+import logging
 import sqlite3
+import tempfile
 import time
 from pathlib import Path
 from threading import Lock
 from typing import Optional
 from uuid import uuid4
+
+logger = logging.getLogger(__name__)
 
 from config import get_settings
 from models.schemas import (
@@ -43,16 +47,55 @@ class SessionStore:
         self._db_path = db_path
         self._ttl_seconds = max(0, int(ttl_seconds))
         self._lock = Lock()
+        self._conn: Optional[sqlite3.Connection] = None
 
-        if db_path != ":memory:":
-            Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-
-        self._conn: Optional[sqlite3.Connection] = sqlite3.connect(
-            db_path,
-            timeout=5.0,
-            check_same_thread=False,
+        candidates = (
+            [":memory:"]
+            if db_path == ":memory:"
+            else [
+                db_path,
+                str(Path(tempfile.gettempdir()) / "bemyagent_mcp" / (Path(db_path).name or "sessions.sqlite3")),
+                ":memory:",
+            ]
         )
-        self._init_schema()
+
+        last_err: Optional[Exception] = None
+        for cand in candidates:
+            try:
+                if cand != ":memory:":
+                    Path(cand).parent.mkdir(parents=True, exist_ok=True)
+                conn = sqlite3.connect(cand, timeout=5.0, check_same_thread=False)
+                self._db_path = cand
+                self._conn = conn
+                self._init_schema()
+                if cand != db_path:
+                    logger.warning(
+                        "SessionStore path '%s' unavailable (%s); fell back to '%s'",
+                        db_path,
+                        last_err,
+                        cand,
+                    )
+                return
+            except (OSError, sqlite3.Error) as exc:
+                last_err = exc
+                if self._conn is not None:
+                    try:
+                        self._conn.close()
+                    except sqlite3.Error:
+                        pass
+                    self._conn = None
+
+        raise RuntimeError(f"SessionStore initialization failed: {last_err}")
+
+    def _apply_pragmas(self, conn: sqlite3.Connection) -> None:
+        if self._db_path == ":memory:":
+            return
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+        except sqlite3.Error:
+            # 일부 컨테이너 tmpfs/읽기전용 환경에서는 WAL 대신 기본 저널 모드로 동작
+            pass
 
     def _connect(self) -> sqlite3.Connection:
         if self._conn is None:
@@ -61,17 +104,13 @@ class SessionStore:
                 timeout=5.0,
                 check_same_thread=False,
             )
-            if self._db_path != ":memory:":
-                self._conn.execute("PRAGMA journal_mode=WAL;")
-                self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._apply_pragmas(self._conn)
         return self._conn
 
     def _init_schema(self) -> None:
         with self._lock:
             conn = self._connect()
-            if self._db_path != ":memory:":
-                conn.execute("PRAGMA journal_mode=WAL;")
-                conn.execute("PRAGMA synchronous=NORMAL;")
+            self._apply_pragmas(conn)
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS sessions (

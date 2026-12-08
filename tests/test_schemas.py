@@ -155,3 +155,31 @@ def test_settings_effective_port_prefers_platform_port() -> None:
     assert Settings(mcp_port=8000, port=None).effective_port == 8000
     assert Settings(mcp_port=9000, port=None).effective_port == 9000
     assert Settings(mcp_port=8000, port=8080).effective_port == 8080
+
+
+def test_sqlite_stores_fallback_cleanly_on_unwritable_path(tmp_path: Path) -> None:
+    """읽기 전용 컨테이너 경로 등으로 기본 SQLite 경로가 실패해도 /tmp 또는 :memory:로 자동 폴백해야 한다."""
+    from models.schemas import Coordinates
+    from services.map_api import TravelCache
+    from services.session_store import SessionStore
+
+    blocker_file = tmp_path / "not_a_dir"
+    blocker_file.write_text("readonly-blocker", encoding="utf-8")
+    unwritable_session_db = str(blocker_file / "sessions.sqlite3")
+    unwritable_cache_db = str(blocker_file / "travel_cache.sqlite3")
+
+    store = SessionStore(db_path=unwritable_session_db, ttl_seconds=60)
+    try:
+        saved = store.upsert(session_id="ro_sess", default_origin="강남역")
+        loaded = store.get(saved.session_id)
+        assert loaded is not None
+        assert loaded.default_origin == "강남역"
+    finally:
+        store.close()
+
+    cache = TravelCache(db_path=unwritable_cache_db)
+    coord = Coordinates(lat=37.4979, lng=127.0276, normalized_address="강남역", source="builtin_fallback")
+    cache.set_geocode("ro_key", coord)
+    loaded_coord = cache.get_geocode("ro_key")
+    assert loaded_coord is not None
+    assert loaded_coord.normalized_address == "강남역"
