@@ -240,35 +240,53 @@ def parse_odsay_best_path(payload: dict[str, Any]) -> Optional[_TransitDetailRes
     if not paths:
         return None
 
+    def _safe_int(val: Any, default: int = 0) -> int:
+        if val is None or isinstance(val, bool):
+            return default
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return default
+
     def _sort_key(path: dict[str, Any]) -> tuple[int, int, int, int]:
         info = path.get("info") or {}
-        total_time = int(info.get("totalTime", 9999))
-        bus_cnt = int(info.get("busTransitCount", 0))
-        sub_cnt = int(info.get("subwayTransitCount", 0))
+        total_time = _safe_int(info.get("totalTime"), 9999)
+        if total_time <= 0:
+            total_time = 9999
+        bus_cnt = max(0, _safe_int(info.get("busTransitCount"), 0))
+        sub_cnt = max(0, _safe_int(info.get("subwayTransitCount"), 0))
         transfers = max(0, bus_cnt + sub_cnt - 1)
-        total_walk = int(info.get("totalWalk", 99999))
-        payment = int(info.get("payment", 99999))
+        total_walk = _safe_int(info.get("totalWalk"), 99999)
+        if total_walk < 0:
+            total_walk = 99999
+        payment = _safe_int(info.get("payment"), 99999)
+        if payment < 0:
+            payment = 99999
         return (total_time, transfers, total_walk, payment)
 
     best = min(paths, key=_sort_key)
     info = best.get("info") or {}
-    total_time = int(info.get("totalTime", 0))
+    total_time = _safe_int(info.get("totalTime"), 0)
     if total_time <= 0:
         return None
 
-    payment = info.get("payment")
-    fare_krw = int(payment) if payment is not None else None
-    bus_cnt = int(info.get("busTransitCount", 0))
-    sub_cnt = int(info.get("subwayTransitCount", 0))
+    payment_raw = info.get("payment")
+    parsed_fare = _safe_int(payment_raw, -1) if payment_raw is not None else -1
+    fare_krw = parsed_fare if parsed_fare >= 0 else None
+    bus_cnt = max(0, _safe_int(info.get("busTransitCount"), 0))
+    sub_cnt = max(0, _safe_int(info.get("subwayTransitCount"), 0))
     transfer_count = max(0, bus_cnt + sub_cnt - 1)
 
     steps: list[TransitStep] = []
     total_walk_minutes = 0
 
     for sp in best.get("subPath") or []:
-        t_type = int(sp.get("trafficType", 0))
-        sec_time = max(0, int(sp.get("sectionTime", 0)))
-        dist_m = max(0, int(sp.get("distance", 0)))
+        t_type = _safe_int(sp.get("trafficType"), 0)
+        sec_time = max(0, _safe_int(sp.get("sectionTime"), 0))
+        dist_m = max(0, _safe_int(sp.get("distance"), 0))
+        raw_st = sp.get("stationCount")
+        st_cnt = _safe_int(raw_st, -1) if raw_st is not None else -1
+        safe_st_cnt = st_cnt if st_cnt >= 0 else None
 
         if t_type == 3:  # 도보
             if sec_time == 0 and dist_m == 0:
@@ -290,7 +308,7 @@ def parse_odsay_best_path(payload: dict[str, Any]) -> Optional[_TransitDetailRes
                     line_name=str(line_name),
                     start_name=sp.get("startName"),
                     end_name=sp.get("endName"),
-                    station_count=int(sp.get("stationCount", 0)),
+                    station_count=safe_st_cnt if safe_st_cnt is not None else 0,
                     distance_m=dist_m,
                     duration_minutes=sec_time,
                 )
@@ -308,7 +326,7 @@ def parse_odsay_best_path(payload: dict[str, Any]) -> Optional[_TransitDetailRes
                     line_name=line_name,
                     start_name=sp.get("startName"),
                     end_name=sp.get("endName"),
-                    station_count=int(sp.get("stationCount", 0)),
+                    station_count=safe_st_cnt if safe_st_cnt is not None else 0,
                     distance_m=dist_m,
                     duration_minutes=sec_time,
                 )

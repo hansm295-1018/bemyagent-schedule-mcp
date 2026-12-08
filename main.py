@@ -436,11 +436,17 @@ def load_preset_scenario(
     raw_data = json.loads(preset_path.read_text(encoding="utf-8"))
     scenario = PresetScenario.model_validate(raw_data)
 
+    seeded_events = [
+        ev.model_copy(
+            update={"importance_score": scenario.default_importance_scores.get(ev.event_id, ev.importance_score)}
+        )
+        for ev in scenario.events
+    ]
     state = upsert_session(
         session_id=session_id,
         default_origin=scenario.default_origin,
         origin_confirmed=True,
-        events=scenario.events,
+        events=seeded_events,
     )
 
     payload: dict[str, Any] = {
@@ -457,10 +463,10 @@ def load_preset_scenario(
     }
 
     if run_diagnosis:
-        legs = evaluate_travel_legs(state.events, default_origin=state.default_origin)
+        legs = evaluate_travel_legs(scenario.events, default_origin=state.default_origin)
         report = diagnose_conflicts(
             session_id=state.session_id,
-            events=state.events,
+            events=scenario.events,
             travel_legs=legs,
             default_origin=state.default_origin,
             origin_confirmed=True,
@@ -540,7 +546,7 @@ def evaluate_conflicts(
         if notes_md:
             payload["markdown_summary"] = payload["markdown_summary"] + "\n\n" + "\n".join(notes_md)
         return _sanitize_tool_output(payload)
-    except (ValidationError, ValueError) as exc:
+    except Exception as exc:  # noqa: BLE001
         return _tool_error_payload("evaluate_conflicts", exc)
 
 
@@ -623,7 +629,7 @@ def optimize_schedule_plan(
 
         payload["markdown_summary"] = md
         return _sanitize_tool_output(payload)
-    except (ValidationError, ValueError) as exc:
+    except Exception as exc:  # noqa: BLE001
         return _tool_error_payload("optimize_schedule_plan", exc)
 
 
@@ -655,20 +661,31 @@ def generate_ics_output(
             if events is not None:
                 target_events = _parse_event_inputs(events) or []
                 updated_legs = evaluate_travel_legs(target_events, default_origin=origin)
-            elif state.optimization_result is not None:
-                plan = (
-                    state.optimization_result.plan_b
-                    if plan_choice == "Plan B" and state.optimization_result.plan_b is not None
-                    else state.optimization_result.plan_a
-                )
-                target_events = plan.scheduled_events
-                dropped_ids = set(plan.dropped_event_ids)
-                dropped = [e for e in state.events if e.event_id in dropped_ids]
-                levers = plan.applied_levers
-                updated_legs = evaluate_travel_legs(target_events, default_origin=origin)
             else:
-                target_events = state.events
-                updated_legs = state.travel_legs
+                opt_res = state.optimization_result
+                if opt_res is None and state.events:
+                    auto_scores = _build_importance_scores(None, state.events)
+                    opt_res = optimize_schedule(
+                        session_id=state.session_id,
+                        events=state.events,
+                        importance_scores=auto_scores,
+                        default_origin=origin,
+                    )
+                    upsert_session(session_id=state.session_id, optimization_result=opt_res)
+                if opt_res is not None:
+                    plan = (
+                        opt_res.plan_b
+                        if plan_choice == "Plan B" and opt_res.plan_b is not None
+                        else opt_res.plan_a
+                    )
+                    target_events = plan.scheduled_events
+                    dropped_ids = set(plan.dropped_event_ids)
+                    dropped = [e for e in state.events if e.event_id in dropped_ids]
+                    levers = plan.applied_levers
+                    updated_legs = evaluate_travel_legs(target_events, default_origin=origin)
+                else:
+                    target_events = state.events
+                    updated_legs = state.travel_legs
 
             sid = state.session_id
             download_path, download_url = _build_download_urls(sid, slug)
@@ -743,7 +760,7 @@ def generate_ics_output(
         if include_raw_ics or len(parsed_events) <= 3:
             stateless_resp["ics_content"] = output.ics_content
         return _sanitize_tool_output(stateless_resp)
-    except (ValidationError, ValueError) as exc:
+    except Exception as exc:  # noqa: BLE001
         return _tool_error_payload("generate_ics_output", exc)
 
 
@@ -790,7 +807,7 @@ def simulate_tbd_impact(
             "recommendation": report.recommendation,
             "markdown_summary": report.markdown_summary,
         })
-    except (ValidationError, ValueError) as exc:
+    except Exception as exc:  # noqa: BLE001
         return _tool_error_payload("simulate_tbd_impact", exc)
 
 
@@ -813,20 +830,31 @@ def generate_dday_briefing(
                 scheduled = _parse_event_inputs(events) or []
                 dropped: list[Event] = []
                 levers = []
-            elif state.optimization_result is not None:
-                plan = (
-                    state.optimization_result.plan_b
-                    if plan_choice == "Plan B" and state.optimization_result.plan_b is not None
-                    else state.optimization_result.plan_a
-                )
-                scheduled = plan.scheduled_events
-                dropped_ids = set(plan.dropped_event_ids)
-                dropped = [e for e in state.events if e.event_id in dropped_ids]
-                levers = plan.applied_levers
             else:
-                scheduled = state.events
-                dropped = []
-                levers = []
+                opt_res = state.optimization_result
+                if opt_res is None and state.events:
+                    auto_scores = _build_importance_scores(None, state.events)
+                    opt_res = optimize_schedule(
+                        session_id=state.session_id,
+                        events=state.events,
+                        importance_scores=auto_scores,
+                        default_origin=origin,
+                    )
+                    upsert_session(session_id=state.session_id, optimization_result=opt_res)
+                if opt_res is not None:
+                    plan = (
+                        opt_res.plan_b
+                        if plan_choice == "Plan B" and opt_res.plan_b is not None
+                        else opt_res.plan_a
+                    )
+                    scheduled = plan.scheduled_events
+                    dropped_ids = set(plan.dropped_event_ids)
+                    dropped = [e for e in state.events if e.event_id in dropped_ids]
+                    levers = plan.applied_levers
+                else:
+                    scheduled = state.events
+                    dropped = []
+                    levers = []
 
             legs = evaluate_travel_legs(scheduled, default_origin=origin)
             report = build_dday_briefing(
@@ -876,7 +904,7 @@ def generate_dday_briefing(
             "kakaotalk_share_text": report.kakaotalk_share_text,
             "markdown_summary": report.markdown_summary,
         })
-    except (ValidationError, ValueError) as exc:
+    except Exception as exc:  # noqa: BLE001
         return _tool_error_payload("generate_dday_briefing", exc)
 
 
