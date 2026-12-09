@@ -695,6 +695,7 @@ def generate_ics_output(
                 events=target_events,
                 travel_legs=updated_legs,
                 dropped_events=dropped,
+                applied_levers=levers,
                 embed_ics_in_markdown=False,
                 download_url=download_url,
             )

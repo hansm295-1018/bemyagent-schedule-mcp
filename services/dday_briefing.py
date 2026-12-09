@@ -224,7 +224,7 @@ def _build_action_message_drafts(
 
         if lv.lever_type == "CHANGE_ROUND":
             slot_str = (
-                f"{_ensure_kst(ev.start_time).strftime('%m/%d %H:%M')}~{_ensure_kst(ev.end_time).strftime('%H:%M')}"
+                f"{_ensure_kst(ev.start_time).strftime('%m/%d %H:%M')}-{_ensure_kst(ev.end_time).strftime('%H:%M')}"
                 if ev.start_time and ev.end_time
                 else "대체 회차"
             )
@@ -235,7 +235,7 @@ def _build_action_message_drafts(
             )
         elif lv.lever_type == "MOVE_FLEXIBLE_EVENT":
             time_str = (
-                f"{_ensure_kst(ev.start_time).strftime('%m/%d %H:%M')}~{_ensure_kst(ev.end_time).strftime('%H:%M')}"
+                f"{_ensure_kst(ev.start_time).strftime('%m/%d %H:%M')}-{_ensure_kst(ev.end_time).strftime('%H:%M')}"
                 if ev.start_time and ev.end_time
                 else "조정 시간대"
             )
@@ -523,7 +523,7 @@ def build_dday_briefing(
 
             item_txt = f"준비물: {', '.join(ev_items)}" if ev_items else (ev.notes or "정상 진행")
             span_txt = (
-                f"{start_kst.strftime('%H:%M')}~{end_kst.strftime('%H:%M')} | {item_txt}"
+                f"{start_kst.strftime('%H:%M')}-{end_kst.strftime('%H:%M')} | {item_txt}"
                 if end_kst > start_kst
                 else item_txt
             )

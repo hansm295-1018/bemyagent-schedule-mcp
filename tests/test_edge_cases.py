@@ -507,3 +507,49 @@ def test_explicit_refund_date_and_online_result_announcement_classification() ->
     assert notice.is_online is True
     assert notice.category == "CHECKPOINT"
     assert notice.event_subtype == "checkpoint"
+
+
+def test_change_round_updates_event_title_round_label() -> None:
+    """회차 변경(CHANGE_ROUND) 적용 시 scheduled_events[].title의 '(1회차)'도 '(2회차)'로 동기화되어야 한다."""
+    hangang = Event(
+        event_id="HANGANG",
+        title="한강대 필답고사",
+        category="FIXED_EVENT",
+        event_subtype="exam",
+        start_time="2026-12-19T09:00:00",
+        end_time="2026-12-19T11:00:00",
+        entry_deadline="2026-12-19T08:30:00",
+        location="고려대학교",
+        importance_score=5,
+    )
+    kistep = Event(
+        event_id="KISTEP_IV",
+        title="한국미래과학기술원 1차 면접 (1회차)",
+        category="FIXED_EVENT",
+        event_subtype="interview",
+        start_time="2026-12-19T11:45:00",
+        end_time="2026-12-19T13:00:00",
+        entry_deadline="2026-12-19T11:25:00",
+        location="연세대학교",
+        importance_score=5,
+        alternative_slots=[
+            {
+                "slot_id": "ROUND_2",
+                "label": "2회차 오후반 (15:30~16:45)",
+                "start_time": "2026-12-19T15:30:00",
+                "end_time": "2026-12-19T16:45:00",
+                "entry_deadline": "2026-12-19T15:10:00",
+            }
+        ],
+    )
+    svc = MapService(api_key="", odsay_api_key="", cache=TravelCache(":memory:"))
+    result = optimize_schedule(
+        session_id="round_title_sync",
+        events=[hangang, kistep],
+        importance_scores={"HANGANG": 5, "KISTEP_IV": 5},
+        map_service=svc,
+    )
+    moved_iv = next(e for e in result.plan_a.scheduled_events if e.event_id == "KISTEP_IV")
+    assert "(2회차)" in moved_iv.title
+    assert "(1회차)" not in moved_iv.title
+    assert moved_iv.start_time is not None and moved_iv.start_time.strftime("%H:%M") == "15:30"

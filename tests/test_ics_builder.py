@@ -16,6 +16,7 @@ from models.schemas import (
     Coordinates,
     Event,
     PresetScenario,
+    ResolutionLever,
     TravelEstimate,
     TravelLegEvaluation,
 )
@@ -275,3 +276,101 @@ def test_ics_builder_ten_runs_byte_identical_reproducibility() -> None:
         for _ in range(10)
     ]
     assert len(set(snapshots)) == 1
+
+
+def test_ics_output_uses_taxi_departure_korean_weekday_and_hyphen_range() -> None:
+    """택시 전환 레버(SWITCH_TO_TAXI)가 있으면 ics_builder도 택시 출발 시각, 한국어 요일, '-' 시간 범위를 출력해야 한다."""
+    prev_ev = Event(
+        event_id="PREV_EX",
+        title="빅데이터분석사 시험",
+        category="FIXED_EVENT",
+        event_subtype="exam",
+        start_time="2026-12-20T10:00:00",
+        end_time="2026-12-20T11:30:00",
+        entry_deadline="2026-12-20T09:40:00",
+        location="서울 강남구 영동대로 513",
+    )
+    next_ev = Event(
+        event_id="NEXT_CT",
+        title="서울디지털금융진흥원 코딩테스트",
+        category="FIXED_EVENT",
+        event_subtype="exam",
+        start_time="2026-12-20T12:30:00",
+        end_time="2026-12-20T14:30:00",
+        entry_deadline="2026-12-20T12:10:00",
+        location="서울 송파구 올림픽로 300",
+    )
+    leg = TravelLegEvaluation(
+        leg_id="LEG_PREV_EX_TO_NEXT_CT",
+        leg_type="event_to_event",
+        from_event_id="PREV_EX",
+        from_title="빅데이터분석사 시험",
+        to_event_id="NEXT_CT",
+        to_title="서울디지털금융진흥원 코딩테스트",
+        departure_available_at=datetime(2026, 12, 20, 11, 40, tzinfo=KST),
+        exit_buffer_minutes=10,
+        entry_buffer_minutes=20,
+        effective_arrival_deadline=datetime(2026, 12, 20, 11, 55, tzinfo=KST),
+        travel=TravelEstimate(
+            origin="코엑스",
+            destination="잠실 롯데월드타워",
+            origin_coord=Coordinates(
+                lat=37.5117,
+                lng=127.0592,
+                normalized_address="서울 강남구 영동대로 513",
+                source="builtin_fallback",
+            ),
+            dest_coord=Coordinates(
+                lat=37.5126,
+                lng=127.1025,
+                normalized_address="서울 송파구 올림픽로 300",
+                source="builtin_fallback",
+            ),
+            distance_km=4.2,
+            transit_minutes=22,
+            taxi_minutes=11,
+            taxi_fare_krw=10000,
+            departure_time=datetime(2026, 12, 20, 11, 33, tzinfo=KST),
+            calculation_source="haversine_fallback",
+        ),
+        recommended_departure_at=datetime(2026, 12, 20, 11, 33, tzinfo=KST),
+        slack_minutes_transit=-7,
+        slack_minutes_taxi=4,
+        taxi_recommended=True,
+    )
+    taxi_lever = ResolutionLever(
+        lever_type="SWITCH_TO_TAXI",
+        target_event_ids=["PREV_EX", "NEXT_CT"],
+        description="빅데이터분석사 시험 -> 코딩테스트 구간 택시 전환 (여유 +4분)",
+        loss_note="택시 비용 약 10,000원",
+    )
+
+    out = build_ics_output(
+        session_id="taxi_ics",
+        plan_label="Plan A",
+        events=[prev_ev, next_ev],
+        travel_legs=[leg],
+        applied_levers=[taxi_lever],
+        embed_ics_in_markdown=False,
+    )
+
+    assert "11:44 (택시)" in out.markdown_summary
+    assert "11:33" not in out.markdown_summary
+    assert "12/20(일) 12:30-14:30" in out.markdown_summary
+    assert "(Sun)" not in out.markdown_summary
+
+    next_link = next(lk for lk in out.google_calendar_links if lk.event_id == "NEXT_CT")
+    qs = parse_qs(urlparse(next_link.url).query)
+    assert "출발 11:44 (택시)" in qs["details"][0]
+
+    cal = icalendar.Calendar.from_ical(out.ics_content)
+    ct_vevent = next(
+        v
+        for v in cal.walk("VEVENT")
+        if str(v.get("summary")) == "서울디지털금융진흥원 코딩테스트"
+    )
+    assert "권장 출발 시각(택시 전환): 11:44 KST" in str(ct_vevent.get("description"))
+    triggers = {alarm.get("trigger").dt for alarm in ct_vevent.walk("VALARM")}
+    # 12:30 시작 대비 11:44 출발 = -46분, 예비 알림 -61분
+    assert timedelta(minutes=-46) in triggers
+    assert timedelta(minutes=-61) in triggers

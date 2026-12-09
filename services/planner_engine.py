@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Callable, Optional, Sequence
@@ -421,7 +422,7 @@ def _build_candidate_task(event: Event, score: int) -> CandidateTask:
                 lever_type="CHANGE_ROUND",
                 lever_description=(
                     f"'{event.title}' 회차 변경: "
-                    f"{start_kst.strftime('%H:%M')}~{end_kst.strftime('%H:%M')} → {slot_display}"
+                    f"{start_kst.strftime('%H:%M')}-{end_kst.strftime('%H:%M')} → {slot_display}"
                 ),
                 slot_label=slot.label,
             )
@@ -467,8 +468,8 @@ def _build_candidate_task(event: Event, score: int) -> CandidateTask:
                     lever_type="MOVE_FLEXIBLE_EVENT",
                     lever_description=(
                         f"유연 일정 '{event.title}' 시간 이동: "
-                        f"{start_kst.strftime('%H:%M')}~{end_kst.strftime('%H:%M')} → "
-                        f"{new_start.strftime('%H:%M')}~{new_end.strftime('%H:%M')}"
+                        f"{start_kst.strftime('%H:%M')}-{end_kst.strftime('%H:%M')} → "
+                        f"{new_start.strftime('%H:%M')}-{new_end.strftime('%H:%M')}"
                     ),
                 )
             )
@@ -546,6 +547,17 @@ def _apply_option_to_event(event: Event, opt: TaskOption) -> Event:
     if opt.location is not None:
         updated.location = opt.location
     if opt.lever_type == "CHANGE_ROUND" and opt.slot_label:
+        new_round_match = re.search(r"(\d+\s*회차)", opt.slot_label)
+        if new_round_match and re.search(r"\d+\s*회차", updated.title):
+            updated.title = re.sub(r"\d+\s*회차", new_round_match.group(1), updated.title)
+        elif not re.search(r"\d+\s*회차", updated.title):
+            short_tag = (
+                new_round_match.group(1)
+                if new_round_match
+                else re.sub(r"\s*\(.*?\)", "", opt.slot_label).strip()
+            )
+            if short_tag and short_tag not in updated.title:
+                updated.title = f"{updated.title} ({short_tag})"
         note_prefix = f"[회차 변경 적용: {opt.slot_label}]"
         updated.notes = f"{note_prefix} {updated.notes}".strip()
     elif opt.lever_type == "MOVE_FLEXIBLE_EVENT" and opt.start_time is not None:
