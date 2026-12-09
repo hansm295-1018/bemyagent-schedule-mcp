@@ -120,6 +120,7 @@ class _ResolvedContext:
     events: list[Event]
     default_origin: str
     origin_confirmed: bool
+    previous_origin: Optional[str] = None
     previous_plan_a: Optional[PlanOption] = None
     calendar_imported_count: int = 0
     calendar_filtered_out_count: int = 0
@@ -229,6 +230,9 @@ def _build_plan_diff(
     prev_plan: PlanOption,
     new_plan: PlanOption,
     all_events: list[Event],
+    *,
+    previous_origin: Optional[str] = None,
+    current_origin: Optional[str] = None,
 ) -> tuple[dict[str, Any], str]:
     """기존 확정 Plan A 대비 새 Plan A의 변경점(추가·신규 포기·시간 이동·점수/경고/택시비 변화)을 O(N) 산출."""
     title_by_id: dict[str, str] = {ev.event_id: ev.title for ev in all_events}
@@ -262,8 +266,15 @@ def _build_plan_diff(
     warning_delta = new_plan.remaining_warning_count - prev_plan.remaining_warning_count
     taxi_delta = new_taxi - prev_taxi
 
+    origin_changed = bool(previous_origin and current_origin and previous_origin != current_origin)
     changed = bool(
-        added_ids or newly_dropped_ids or shifted or score_delta or warning_delta or taxi_delta
+        added_ids
+        or newly_dropped_ids
+        or shifted
+        or score_delta
+        or warning_delta
+        or taxi_delta
+        or origin_changed
     )
     diff_dict: dict[str, Any] = {
         "changed": changed,
@@ -273,12 +284,15 @@ def _build_plan_diff(
         "score_delta": score_delta,
         "warning_delta": warning_delta,
         "taxi_cost_delta_krw": taxi_delta,
+        "origin_changed": origin_changed,
     }
 
     lines = ["", "### 기존 Plan A 대비 변경점 (Diff)"]
     if not changed:
         lines.append("- 기존 Plan A와 변동 사항이 없습니다.")
     else:
+        if origin_changed:
+            lines.append(f"- **기준 출발지 변경**: {previous_origin} → {current_origin}")
         if added_ids:
             names = ", ".join(title_by_id.get(i, i) for i in added_ids)
             lines.append(f"- **신규 반영**: {names}")
@@ -287,10 +301,11 @@ def _build_plan_diff(
             lines.append(f"- **기존 대비 밀림/포기**: {names}")
         for sh in shifted:
             lines.append(f"- **시간 변경**: {sh['title']} ({sh['from']} → {sh['to']})")
-        lines.append(
-            f"- **지표 변화**: 중요도 {score_delta:+d}점 / 잔여 경고 {warning_delta:+d}건 / "
-            f"택시 추가비용 {taxi_delta:+,d}원"
-        )
+        if added_ids or newly_dropped_ids or shifted or score_delta or warning_delta or taxi_delta:
+            lines.append(
+                f"- **지표 변화**: 중요도 {score_delta:+d}점 / 잔여 경고 {warning_delta:+d}건 / "
+                f"택시 추가비용 {taxi_delta:+,d}원"
+            )
     return diff_dict, "\n".join(lines)
 
 
@@ -353,6 +368,7 @@ def _resolve_events_and_origin(
                 events=state.events,
                 default_origin=state.default_origin,
                 origin_confirmed=state.origin_confirmed,
+                previous_origin=existing.default_origin,
                 previous_plan_a=prev_plan_a,
                 calendar_imported_count=len(filtered_ics),
                 calendar_filtered_out_count=filtered_out,
@@ -611,15 +627,23 @@ def optimize_schedule_plan(
             else ev
             for ev in ctx.events
         ]
+        explicit_origin_passed = bool(default_origin and default_origin.strip())
+        plan_a_legs = (
+            evaluate_travel_legs(result.plan_a.scheduled_events, default_origin=ctx.default_origin)
+            if explicit_origin_passed
+            else None
+        )
         upsert_session(
             session_id=ctx.session_id,
             events=persisted_events,
+            travel_legs=plan_a_legs,
             optimization_result=result,
         )
 
         md = result.markdown_summary
         payload: dict[str, Any] = {
             "session_id": result.session_id,
+            "default_origin": ctx.default_origin,
             "is_tie": result.is_tie,
             "comparison_summary": result.comparison_summary,
             "plan_a": _compact_plan_option(result.plan_a),
@@ -627,8 +651,28 @@ def optimize_schedule_plan(
             "markdown_summary": md,
         }
 
+        if plan_a_legs is not None:
+            base_legs = [lg for lg in plan_a_legs if lg.leg_type == "base_to_event"]
+            if base_legs:
+                origin_lines = [
+                    "",
+                    f"### 기준 출발지({ctx.default_origin}) 기준 일별 첫 이동 출발 시각 (Plan A)",
+                ]
+                for lg in base_legs:
+                    origin_lines.append(
+                        f"- {lg.recommended_departure_at.strftime('%m/%d')} **{lg.recommended_departure_at.strftime('%H:%M')}** 출발 "
+                        f"({ctx.default_origin} → {lg.to_title}, 대중교통 약 {lg.travel.transit_minutes}분)"
+                    )
+                md = md + "\n" + "\n".join(origin_lines)
+
         if ctx.previous_plan_a is not None:
-            diff_dict, diff_md = _build_plan_diff(ctx.previous_plan_a, result.plan_a, ctx.events)
+            diff_dict, diff_md = _build_plan_diff(
+                ctx.previous_plan_a,
+                result.plan_a,
+                ctx.events,
+                previous_origin=ctx.previous_origin,
+                current_origin=ctx.default_origin,
+            )
             payload["plan_diff"] = diff_dict
             md = md + "\n" + diff_md
 
@@ -674,7 +718,8 @@ def generate_ics_output(
         if state is not None:
             dropped: list[Event] = []
             levers = []
-            origin = (default_origin or "").strip() or state.default_origin
+            explicit_origin_override = (default_origin or "").strip() or None
+            origin = explicit_origin_override or state.default_origin
             if events is not None:
                 target_events = _parse_event_inputs(events) or []
                 updated_legs = evaluate_travel_legs(target_events, default_origin=origin)
@@ -712,10 +757,16 @@ def generate_ics_output(
                 events=target_events,
                 travel_legs=updated_legs,
                 dropped_events=dropped,
+                applied_levers=levers,
                 embed_ics_in_markdown=False,
                 download_url=download_url,
             )
-            upsert_session(session_id=sid, generated_ics=(slug, output.ics_content))
+            upsert_session(
+                session_id=sid,
+                default_origin=origin if explicit_origin_override is not None else None,
+                origin_confirmed=True if explicit_origin_override is not None else None,
+                generated_ics=(slug, output.ics_content),
+            )
 
             response: dict[str, Any] = {
                 "session_id": sid,
@@ -842,7 +893,8 @@ def generate_dday_briefing(
     try:
         state = get_session(session_id) if session_id else None
         if state is not None:
-            origin = (default_origin or "").strip() or state.default_origin
+            explicit_origin_override = (default_origin or "").strip() or None
+            origin = explicit_origin_override or state.default_origin
             if events is not None:
                 scheduled = _parse_event_inputs(events) or []
                 dropped: list[Event] = []
@@ -874,6 +926,13 @@ def generate_dday_briefing(
                     levers = []
 
             legs = evaluate_travel_legs(scheduled, default_origin=origin)
+            if explicit_origin_override is not None:
+                upsert_session(
+                    session_id=state.session_id,
+                    default_origin=origin,
+                    origin_confirmed=True,
+                    travel_legs=legs,
+                )
             report = build_dday_briefing(
                 session_id=state.session_id,
                 plan_label=plan_choice,

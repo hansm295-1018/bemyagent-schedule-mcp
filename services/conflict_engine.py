@@ -373,8 +373,8 @@ def diagnose_conflicts(
                 day_str,
                 -mins,
                 f"{a.title} ↔ {b.title} 시간 직접 겹침 ({mins}분)",
-                f"{_ensure_kst(a.start_time).strftime('%m/%d %H:%M~')}{_ensure_kst(a.end_time).strftime('%H:%M')}와 "
-                f"{_ensure_kst(b.start_time).strftime('%H:%M~')}{_ensure_kst(b.end_time).strftime('%H:%M')}가 "
+                f"{_ensure_kst(a.start_time).strftime('%m/%d %H:%M-')}{_ensure_kst(a.end_time).strftime('%H:%M')}와 "
+                f"{_ensure_kst(b.start_time).strftime('%H:%M-')}{_ensure_kst(b.end_time).strftime('%H:%M')}가 "
                 f"{mins}분 겹쳐 동시 진행이 물리적으로 불가능합니다.",
             )
         )

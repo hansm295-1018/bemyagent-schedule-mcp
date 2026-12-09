@@ -126,6 +126,8 @@ class SessionStore:
                 ON sessions (updated_at)
                 """
             )
+            # 기존 읽기 전용 DB 파일에서도 초기화 시점에 쓰기 가능 여부를 즉시 검증
+            conn.execute("PRAGMA user_version = 1;")
             conn.commit()
 
     def _prune_locked(self, conn: sqlite3.Connection, now: float) -> int:

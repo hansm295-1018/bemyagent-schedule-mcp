@@ -25,8 +25,18 @@ from urllib.parse import urlencode
 import icalendar
 
 from config import CHECKPOINT_DAYS_BEFORE, DEFAULT_DEPARTURE_ALARM_MINUTES, KST
-from models.schemas import Event, GoogleCalendarLink, IcsOutput, TravelLegEvaluation
-from services.dday_briefing import extract_checklist_items, extract_days_before_deadlines
+from models.schemas import (
+    Event,
+    GoogleCalendarLink,
+    IcsOutput,
+    ResolutionLever,
+    TravelLegEvaluation,
+)
+from services.dday_briefing import (
+    extract_checklist_items,
+    extract_days_before_deadlines,
+    weekday_ko,
+)
 
 ICS_PRODID = "-//Be My Agent//Schedule MCP//KO"
 ICS_UID_DOMAIN = "bemyagent-schedule.local"
@@ -60,6 +70,7 @@ class CalendarEntry:
     location: Optional[str] = None
     description: str = ""
     recommended_departure_at: Optional[datetime] = None
+    use_taxi: bool = False
     is_checkpoint: bool = False
     is_deadline: bool = False
     create_checkpoints: bool = False
@@ -506,6 +517,8 @@ def _index_travel_legs(
 def _event_to_calendar_entry(
     event: Event,
     leg: Optional[TravelLegEvaluation],
+    *,
+    taxi_pairs: Optional[set[tuple[str, str]]] = None,
 ) -> Optional[CalendarEntry]:
     """`Event` 모델을 저수준 `CalendarEntry`로 변환 (미확정 TBD는 None 반환)."""
     if event.is_tbd or event.start_time is None:
@@ -513,19 +526,38 @@ def _event_to_calendar_entry(
 
     end_time = event.end_time or event.start_time
     desc_lines: list[str] = []
+    used_taxi = bool(
+        leg is not None
+        and taxi_pairs
+        and leg.from_event_id is not None
+        and (leg.from_event_id, event.event_id) in taxi_pairs
+        and leg.travel.taxi_minutes is not None
+    )
+    effective_dep: Optional[datetime] = None
 
     if event.entry_deadline is not None:
         desc_lines.append(f"입실 마감: {event.entry_deadline.strftime('%Y-%m-%d %H:%M KST')}")
     if leg is not None:
-        desc_lines.append(
-            f"권장 출발 시각: {leg.recommended_departure_at.strftime('%H:%M KST')} "
-            f"(출발지: {leg.from_title})"
-        )
-        if leg.travel.transit_route_summary:
-            desc_lines.append(f"이동 경로: {leg.travel.transit_route_summary}")
-        if leg.taxi_recommended and leg.travel.taxi_minutes is not None:
+        if used_taxi and leg.travel.taxi_minutes is not None:
+            effective_dep = leg.effective_arrival_deadline - timedelta(
+                minutes=leg.travel.taxi_minutes
+            )
             fare_str = f", 약 {leg.travel.taxi_fare_krw:,}원" if leg.travel.taxi_fare_krw else ""
-            desc_lines.append(f"택시 대안: {leg.travel.taxi_minutes}분{fare_str}")
+            desc_lines.append(
+                f"권장 출발 시각(택시 전환): {effective_dep.strftime('%H:%M KST')} "
+                f"(출발지: {leg.from_title}, 예상 {leg.travel.taxi_minutes}분{fare_str})"
+            )
+        else:
+            effective_dep = leg.recommended_departure_at
+            desc_lines.append(
+                f"권장 출발 시각: {effective_dep.strftime('%H:%M KST')} "
+                f"(출발지: {leg.from_title})"
+            )
+            if leg.travel.transit_route_summary:
+                desc_lines.append(f"이동 경로: {leg.travel.transit_route_summary}")
+            if leg.taxi_recommended and leg.travel.taxi_minutes is not None:
+                fare_str = f", 약 {leg.travel.taxi_fare_krw:,}원" if leg.travel.taxi_fare_krw else ""
+                desc_lines.append(f"택시 대안: {leg.travel.taxi_minutes}분{fare_str}")
         if leg.travel.kakao_map_url:
             desc_lines.append(f"카카오맵 길찾기: {leg.travel.kakao_map_url}")
     if event.citation:
@@ -551,7 +583,8 @@ def _event_to_calendar_entry(
         end_time=end_time,
         location=event.location,
         description="\n".join(desc_lines),
-        recommended_departure_at=leg.recommended_departure_at if leg is not None else None,
+        recommended_departure_at=effective_dep,
+        use_taxi=used_taxi,
         is_checkpoint=is_checkpoint,
         is_deadline=is_deadline,
         create_checkpoints=create_checkpoints,
@@ -587,23 +620,29 @@ def _build_markdown_summary(
     ]
 
     for entry in main_entries:
-        start_s = entry.start_time.strftime("%m/%d(%a) %H:%M")
-        end_s = entry.end_time.strftime("%H:%M") if entry.end_time > entry.start_time else "마감"
-        dep_s = (
-            entry.recommended_departure_at.strftime("%H:%M")
-            if entry.recommended_departure_at is not None
-            else "-"
-        )
+        start_s = f"{entry.start_time.strftime('%m/%d')}({weekday_ko(entry.start_time.date())}) {entry.start_time.strftime('%H:%M')}"
+        if entry.end_time > entry.start_time:
+            time_cell = f"{start_s}-{entry.end_time.strftime('%H:%M')}"
+        elif entry.is_deadline:
+            time_cell = f"{start_s} 마감"
+        else:
+            time_cell = start_s
+        if entry.recommended_departure_at is not None:
+            dep_hhmm = entry.recommended_departure_at.strftime("%H:%M")
+            dep_s = f"{dep_hhmm} (택시)" if entry.use_taxi else dep_hhmm
+        else:
+            dep_s = "-"
         url = link_by_id.get(entry.entry_id, "")
         link_md = f"[등록하기]({url})" if url else "-"
-        lines.append(f"| {start_s}~{end_s} | {entry.title} | {dep_s} | {link_md} |")
+        lines.append(f"| {time_cell} | {entry.title} | {dep_s} | {link_md} |")
 
     if refund_entries:
         lines.extend(["", "### 2. 포기 일정 환불 마감 보호 (자동 보존)"])
         for rf in refund_entries:
             rf_url = link_by_id.get(rf.entry_id, "")
             rf_link = f" · [구글 캘린더 등록]({rf_url})" if rf_url else ""
-            lines.append(f"- **{rf.start_time.strftime('%m/%d(%a) %H:%M')}** {rf.title}{rf_link}")
+            rf_dt_s = f"{rf.start_time.strftime('%m/%d')}({weekday_ko(rf.start_time.date())}) {rf.start_time.strftime('%H:%M')}"
+            lines.append(f"- **{rf_dt_s}** {rf.title}{rf_link}")
 
     if tbd_events:
         sec_no = 3 if refund_entries else 2
@@ -655,17 +694,27 @@ def build_ics_output(
     events: list[Event],
     travel_legs: Optional[list[TravelLegEvaluation]] = None,
     dropped_events: Optional[Sequence[Event]] = None,
+    applied_levers: Sequence[ResolutionLever] = (),
     embed_ics_in_markdown: bool = True,
     download_url: Optional[str] = None,
 ) -> IcsOutput:
     """확정 일정 목록으로 표준 .ics 텍스트(D-7/3/1 + D-1 22:00 + 포기 환불 마감)와 구글 캘린더 링크 생성."""
     leg_map = _index_travel_legs(travel_legs)
+    taxi_pairs: set[tuple[str, str]] = {
+        (lv.target_event_ids[0], lv.target_event_ids[1])
+        for lv in applied_levers
+        if lv.lever_type == "SWITCH_TO_TAXI" and len(lv.target_event_ids) >= 2
+    }
 
     main_entries: list[CalendarEntry] = []
     tbd_events: list[Event] = []
 
     for ev in events:
-        entry = _event_to_calendar_entry(ev, leg_map.get(ev.event_id))
+        entry = _event_to_calendar_entry(
+            ev,
+            leg_map.get(ev.event_id),
+            taxi_pairs=taxi_pairs,
+        )
         if entry is None:
             tbd_events.append(ev)
         else:
@@ -696,7 +745,12 @@ def build_ics_output(
         # 권장 출발·입실 마감 핵심 시각만 간결히 담고, 전체 상세 설명은 .ics 파일 본문에 유지합니다.
         gcal_parts: list[str] = []
         if entry.recommended_departure_at is not None:
-            gcal_parts.append(f"출발 {entry.recommended_departure_at.strftime('%H:%M')}")
+            dep_tag = (
+                f"출발 {entry.recommended_departure_at.strftime('%H:%M')} (택시)"
+                if entry.use_taxi
+                else f"출발 {entry.recommended_departure_at.strftime('%H:%M')}"
+            )
+            gcal_parts.append(dep_tag)
         for ln in entry.description.splitlines():
             s_ln = ln.strip()
             if s_ln.startswith("입실 마감:"):

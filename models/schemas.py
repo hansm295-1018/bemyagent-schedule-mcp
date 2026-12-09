@@ -148,21 +148,27 @@ _FALSE_TOKENS: set[str] = {
     "고정일정",
     "고정 일정",
 }
-_ONLINE_LOCATION_TOKENS: tuple[str, ...] = (
+_STRICT_ONLINE_LOCATION_TOKENS: tuple[str, ...] = (
     "온라인",
     "online",
     "비대면",
     "zoom",
     "화상",
     "웹 제출",
+    "개별 조회",
+    "개별조회",
+)
+_SOFT_ONLINE_LOCATION_TOKENS: tuple[str, ...] = (
     "홈페이지",
     "포털",
     "웹사이트",
     "인터넷",
-    "개별 조회",
-    "개별조회",
     "모바일",
     "portal",
+)
+_ONLINE_LOCATION_TOKENS: tuple[str, ...] = (
+    *_STRICT_ONLINE_LOCATION_TOKENS,
+    *_SOFT_ONLINE_LOCATION_TOKENS,
 )
 _ONLINE_RESULT_TITLE_TOKENS: tuple[str, ...] = (
     "합격자 발표",
@@ -192,6 +198,27 @@ _PHYSICAL_VENUE_TOKENS: tuple[str, ...] = (
     "청사",
     "센터",
 )
+
+
+def _has_physical_venue(loc_str: str) -> bool:
+    low = loc_str.strip().lower()
+    if not low:
+        return False
+    return bool(
+        any(tok in low for tok in _PHYSICAL_VENUE_TOKENS)
+        or re.search(r"(?:시|구|동|로|길|역)\b|\d+층", low)
+    )
+
+
+def _is_online_location_text(loc_str: str) -> bool:
+    low = loc_str.strip().lower()
+    if not low:
+        return False
+    if any(tok in low for tok in _STRICT_ONLINE_LOCATION_TOKENS):
+        return True
+    if any(tok in low for tok in _SOFT_ONLINE_LOCATION_TOKENS) and not _has_physical_venue(low):
+        return True
+    return False
 
 
 def _coerce_bool_value(value: Any, default: bool = False) -> bool:
@@ -232,11 +259,13 @@ def _infer_event_subtype(raw_hint: str, title: str, category: str) -> str:
         return "deadline"
     if category == "CHECKPOINT":
         return "checkpoint"
+    if "스터디" in combined:
+        return "meeting"
     if any(k in combined for k in ("exam", "시험", "필기", "논술", "코딩테스트", "코테", "자격증", "고사")):
         return "exam"
     if any(k in combined for k in ("interview", "면접", "pt")):
         return "interview"
-    if any(k in combined for k in ("meeting", "회의", "미팅", "스터디", "세미나", "상담")):
+    if any(k in combined for k in ("meeting", "회의", "미팅", "세미나", "상담")):
         return "meeting"
     if any(k in combined for k in ("personal", "약속", "개인", "식사", "병원")):
         return "personal"
@@ -676,16 +705,11 @@ class Event(BaseModel):
         if explicit_online is not None:
             data["is_online"] = _coerce_bool_value(explicit_online, default=False)
         else:
-            has_online_loc = bool(loc_str and any(tok in loc_str for tok in _ONLINE_LOCATION_TOKENS))
             is_result_notice = any(tok in title_str for tok in _ONLINE_RESULT_TITLE_TOKENS)
-            has_physical_loc = bool(
-                loc_str
-                and (
-                    any(tok in loc_str for tok in _PHYSICAL_VENUE_TOKENS)
-                    or re.search(r"(?:시|구|동|로|길|역)\b|\d+층", loc_str)
-                )
+            data["is_online"] = bool(
+                _is_online_location_text(loc_str)
+                or (is_result_notice and not _has_physical_venue(loc_str))
             )
-            data["is_online"] = bool(has_online_loc or (is_result_notice and not has_physical_loc))
 
         # category 자유 문자열/누락 자동 정규화
         raw_cat = str(data.get("category") or "").strip()
@@ -760,11 +784,17 @@ class Event(BaseModel):
         if self.tbd_window_start and self.tbd_window_end:
             if self.tbd_window_end < self.tbd_window_start:
                 raise ValueError(f"Event '{self.event_id}' tbd_window_end < tbd_window_start")
-        # DEADLINE/CHECKPOINT이면서 물리적 주소가 아니면 온라인으로 처리
-        if self.category in ("DEADLINE", "CHECKPOINT") and (
-            not self.location
-            or any(tok in self.location.lower() for tok in _ONLINE_LOCATION_TOKENS)
+        # 온라인 합격자 발표·공지 및 순수 온라인 장소는 LLM이 FIXED_EVENT/is_online=False로 넘겨도 자동 보정
+        loc_text = self.location or ""
+        if any(tok in self.title for tok in _ONLINE_RESULT_TITLE_TOKENS) and not _has_physical_venue(
+            loc_text
         ):
+            self.category = "CHECKPOINT"
+            self.event_subtype = "checkpoint"
+            self.is_online = True
+        if _is_online_location_text(loc_text):
+            self.is_online = True
+        if self.category in ("DEADLINE", "CHECKPOINT") and not self.location:
             self.is_online = True
         # LLM이 entry_deadline·cost_krw 필드를 누락해도 notes/citation에 명시돼 있으면 결정론적 백업 복원
         combined_text = f"{self.citation} {self.notes}".strip()
@@ -785,7 +815,16 @@ class Event(BaseModel):
         # 공식 시험·면접(exam/interview)은 주최 측 고정 일정이므로 명시적 유연 조율 표현이 없으면
         # LLM이 실수로 is_flexible=True를 넘겨 임의 시각(예: 국가시험 08:00)으로 이동하는 현상 차단
         if self.is_flexible and self.event_subtype in ("exam", "interview"):
-            flex_hints = ("조정 가능", "늦추기 가능", "앞당기기 가능", "시간 조정", "시간 조율", "유연 일정")
+            flex_hints = (
+                "조정 가능",
+                "늦추기 가능",
+                "앞당기기 가능",
+                "시간 조정",
+                "시간 조율",
+                "유연 일정",
+                "스터디",
+                "모의",
+            )
             full_hint_text = f"{self.title} {combined_text}"
             if not any(tok in full_hint_text for tok in flex_hints):
                 self.is_flexible = False

@@ -60,9 +60,18 @@ _DAYS_BEFORE_RE = re.compile(
     r"([^\n,.]*?(\d{1,2})\s*일\s*전(?:\s*\([^)]*\))?(?:\s*(?:까지|이내))?[^\n,.]*)"
 )
 _EXPLICIT_DATE_RE = re.compile(
-    r"(?:(?P<y>202\d)\s*[년./-]\s*)?(?P<m>\d{1,2})\s*(?:월\s*|[./-])\s*(?P<d>\d{1,2})\s*일?"
+    r"(?<!\d)(?:(?P<y>202\d)\s*[년./-]\s*)?(?P<m>\d{1,2})\s*(?:월\s*|[./-])\s*(?P<d>\d{1,2})(?:\s*일)?(?!\d|\s*(?:%|배|점|원|분|시간|명)|[./-]\d)"
 )
 _REFUND_NEGATION_TOKENS: tuple[str, ...] = ("환불 불가", "환불이 불가", "환불 안", "반환 불가", "반환하지 않")
+_REFUND_POSITIVE_TOKENS: tuple[str, ...] = (
+    "전액 환불",
+    "100% 환불",
+    "환불 가능",
+    "전액 반환",
+    "취소 가능",
+    "환불됩니다",
+    "반환됩니다",
+)
 
 
 def _ensure_kst(dt: datetime) -> datetime:
@@ -140,13 +149,21 @@ def extract_days_before_deadlines(
 
     # 2) 절대 날짜 환불 마감 파싱 (예: "12/17 23:59까지 전액 환불" — "환불 불가" 문장 제외)
     if not any(at == "REFUND_DEADLINE" for _d, at, _s in results):
-        for clause in re.split(r"[\n,;]+|(?<!\d)\.(?!\d)", text):
+        for clause in re.split(r"[\n,;·|]+|\s+/\s+|(?<!\d)\.(?!\d)", text):
             c = clause.strip()
             if not c or not any(tok in c for tok in ("환불", "취소")):
                 continue
-            if any(neg in c for neg in _REFUND_NEGATION_TOKENS) and "까지" not in c:
+            if any(neg in c for neg in _REFUND_NEGATION_TOKENS) and not any(
+                pos in c for pos in _REFUND_POSITIVE_TOKENS
+            ):
                 continue
             for dm in _EXPLICIT_DATE_RE.finditer(c):
+                # 같은 절 안에 부정·긍정이 공존할 때 '12/18 이후/부터 환불 불가' 구간 날짜는 건너뜀
+                after_txt = c[dm.end() : dm.end() + 20]
+                if any(neg in c for neg in _REFUND_NEGATION_TOKENS) and any(
+                    tok in after_txt for tok in ("이후", "부터")
+                ):
+                    continue
                 y_raw, m_raw, d_raw = dm.group("y"), int(dm.group("m")), int(dm.group("d"))
                 if not (1 <= m_raw <= 12 and 1 <= d_raw <= 31):
                     continue
@@ -224,7 +241,7 @@ def _build_action_message_drafts(
 
         if lv.lever_type == "CHANGE_ROUND":
             slot_str = (
-                f"{_ensure_kst(ev.start_time).strftime('%m/%d %H:%M')}~{_ensure_kst(ev.end_time).strftime('%H:%M')}"
+                f"{_ensure_kst(ev.start_time).strftime('%m/%d %H:%M')}-{_ensure_kst(ev.end_time).strftime('%H:%M')}"
                 if ev.start_time and ev.end_time
                 else "대체 회차"
             )
@@ -235,7 +252,7 @@ def _build_action_message_drafts(
             )
         elif lv.lever_type == "MOVE_FLEXIBLE_EVENT":
             time_str = (
-                f"{_ensure_kst(ev.start_time).strftime('%m/%d %H:%M')}~{_ensure_kst(ev.end_time).strftime('%H:%M')}"
+                f"{_ensure_kst(ev.start_time).strftime('%m/%d %H:%M')}-{_ensure_kst(ev.end_time).strftime('%H:%M')}"
                 if ev.start_time and ev.end_time
                 else "조정 시간대"
             )
@@ -523,7 +540,7 @@ def build_dday_briefing(
 
             item_txt = f"준비물: {', '.join(ev_items)}" if ev_items else (ev.notes or "정상 진행")
             span_txt = (
-                f"{start_kst.strftime('%H:%M')}~{end_kst.strftime('%H:%M')} | {item_txt}"
+                f"{start_kst.strftime('%H:%M')}-{end_kst.strftime('%H:%M')} | {item_txt}"
                 if end_kst > start_kst
                 else item_txt
             )
