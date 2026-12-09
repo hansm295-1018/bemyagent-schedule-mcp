@@ -594,21 +594,50 @@ def optimize_schedule_plan(
             else ev
             for ev in ctx.events
         ]
+        explicit_origin_passed = bool(default_origin and default_origin.strip())
+        updated_session_legs = (
+            evaluate_travel_legs(persisted_events, default_origin=ctx.default_origin)
+            if explicit_origin_passed
+            else None
+        )
         upsert_session(
             session_id=ctx.session_id,
             events=persisted_events,
+            travel_legs=updated_session_legs,
             optimization_result=result,
         )
 
         md = result.markdown_summary
         payload: dict[str, Any] = {
             "session_id": result.session_id,
+            "default_origin": ctx.default_origin,
             "is_tie": result.is_tie,
             "comparison_summary": result.comparison_summary,
             "plan_a": _compact_plan_option(result.plan_a),
             "plan_b": _compact_plan_option(result.plan_b) if result.plan_b is not None else None,
             "markdown_summary": md,
         }
+
+        if explicit_origin_passed:
+            plan_a_legs = (
+                updated_session_legs
+                if updated_session_legs is not None
+                and len(persisted_events) == len(result.plan_a.scheduled_events)
+                and not result.plan_a.applied_levers
+                else evaluate_travel_legs(result.plan_a.scheduled_events, default_origin=ctx.default_origin)
+            )
+            base_legs = [lg for lg in plan_a_legs if lg.leg_type == "base_to_event"]
+            if base_legs:
+                origin_lines = [
+                    "",
+                    f"### 기준 출발지({ctx.default_origin}) 기준 일별 첫 이동 출발 시각 (Plan A)",
+                ]
+                for lg in base_legs:
+                    origin_lines.append(
+                        f"- {lg.recommended_departure_at.strftime('%m/%d')} **{lg.recommended_departure_at.strftime('%H:%M')}** 출발 "
+                        f"({ctx.default_origin} → {lg.to_title}, 대중교통 약 {lg.travel.transit_minutes}분)"
+                    )
+                md = md + "\n" + "\n".join(origin_lines)
 
         if ctx.previous_plan_a is not None:
             diff_dict, diff_md = _build_plan_diff(ctx.previous_plan_a, result.plan_a, ctx.events)

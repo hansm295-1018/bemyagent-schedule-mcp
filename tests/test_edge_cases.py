@@ -553,3 +553,59 @@ def test_change_round_updates_event_title_round_label() -> None:
     assert "(2회차)" in moved_iv.title
     assert "(1회차)" not in moved_iv.title
     assert moved_iv.start_time is not None and moved_iv.start_time.strftime("%H:%M") == "15:30"
+
+
+def test_deadline_location_does_not_break_chain_and_optimize_reflects_origin_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DEADLINE/CHECKPOINT에 잘못된 장소가 있어도 오프라인 체이닝이 유지되고, optimize_schedule_plan의 출발지 변경이 즉시 반영되어야 한다."""
+    clear_all_sessions()
+    isolated_map = MapService(api_key="", odsay_api_key="", cache=TravelCache(":memory:"))
+    monkeypatch.setattr(map_api_module, "_DEFAULT_SERVICE", isolated_map)
+
+    from main import evaluate_conflicts, optimize_schedule_plan
+    from services.buffer_calc import evaluate_travel_legs
+
+    ev1 = Event(
+        event_id="JAMSIL_EX",
+        title="잠실 오전 시험",
+        category="FIXED_EVENT",
+        event_subtype="exam",
+        start_time="2026-12-20T09:00:00",
+        end_time="2026-12-20T11:00:00",
+        location="잠실 롯데월드타워",
+        importance_score=5,
+    )
+    bogus_deadline = Event(
+        event_id="ONLINE_DL",
+        title="중간 온라인 서류 마감",
+        category="DEADLINE",
+        event_subtype="deadline",
+        is_online=False,  # LLM 실수 시뮬레이션
+        start_time="2026-12-20T11:30:00",
+        end_time="2026-12-20T11:30:00",
+        location="강남역",
+        importance_score=4,
+    )
+    ev2 = Event(
+        event_id="SINCHON_EX",
+        title="신촌 오후 면접",
+        category="FIXED_EVENT",
+        event_subtype="interview",
+        start_time="2026-12-20T14:00:00",
+        end_time="2026-12-20T15:00:00",
+        location="신촌역",
+        importance_score=5,
+    )
+    legs = evaluate_travel_legs([ev1, bogus_deadline, ev2], default_origin="강남역", map_service=isolated_map)
+    event_legs = [lg for lg in legs if lg.leg_type == "event_to_event"]
+    assert len(event_legs) == 1
+    assert event_legs[0].from_event_id == "JAMSIL_EX"
+    assert event_legs[0].to_event_id == "SINCHON_EX"
+
+    diag = evaluate_conflicts(events=[ev1.model_dump(mode="json"), ev2.model_dump(mode="json")], default_origin="강남역")
+    sid = diag["session_id"]
+    opt_js = optimize_schedule_plan(session_id=sid, default_origin="잠실")
+    assert opt_js["default_origin"] == "잠실"
+    assert "기준 출발지(잠실)" in opt_js["markdown_summary"]
+    assert "잠실 → 잠실 오전 시험" in opt_js["markdown_summary"]

@@ -230,7 +230,13 @@ def evaluate_travel_legs(
 
     by_date: dict[date, list[Event]] = defaultdict(list)
     for ev in events:
-        if ev.is_online or ev.is_tbd or ev.start_time is None or not ev.location:
+        if (
+            ev.is_online
+            or ev.is_tbd
+            or ev.category in ("DEADLINE", "CHECKPOINT")
+            or ev.start_time is None
+            or not ev.location
+        ):
             continue
         by_date[_ensure_kst(ev.start_time).date()].append(ev)
 
