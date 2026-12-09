@@ -621,7 +621,12 @@ def _build_markdown_summary(
 
     for entry in main_entries:
         start_s = f"{entry.start_time.strftime('%m/%d')}({weekday_ko(entry.start_time.date())}) {entry.start_time.strftime('%H:%M')}"
-        end_s = entry.end_time.strftime("%H:%M") if entry.end_time > entry.start_time else "마감"
+        if entry.end_time > entry.start_time:
+            time_cell = f"{start_s}-{entry.end_time.strftime('%H:%M')}"
+        elif entry.is_deadline:
+            time_cell = f"{start_s} 마감"
+        else:
+            time_cell = start_s
         if entry.recommended_departure_at is not None:
             dep_hhmm = entry.recommended_departure_at.strftime("%H:%M")
             dep_s = f"{dep_hhmm} (택시)" if entry.use_taxi else dep_hhmm
@@ -629,7 +634,7 @@ def _build_markdown_summary(
             dep_s = "-"
         url = link_by_id.get(entry.entry_id, "")
         link_md = f"[등록하기]({url})" if url else "-"
-        lines.append(f"| {start_s}-{end_s} | {entry.title} | {dep_s} | {link_md} |")
+        lines.append(f"| {time_cell} | {entry.title} | {dep_s} | {link_md} |")
 
     if refund_entries:
         lines.extend(["", "### 2. 포기 일정 환불 마감 보호 (자동 보존)"])

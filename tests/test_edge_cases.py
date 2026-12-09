@@ -550,9 +550,129 @@ def test_change_round_updates_event_title_round_label() -> None:
         map_service=svc,
     )
     moved_iv = next(e for e in result.plan_a.scheduled_events if e.event_id == "KISTEP_IV")
-    assert "(2회차)" in moved_iv.title
+    assert "(2회차 오후반)" in moved_iv.title
     assert "(1회차)" not in moved_iv.title
     assert moved_iv.start_time is not None and moved_iv.start_time.strftime("%H:%M") == "15:30"
+
+    # 원 제목에 '(1회차 오전반)'이 있어도 '(2회차 오후반)'으로 통째 치환되어야 함
+    kistep_am = kistep.model_copy(update={"title": "한국미래과학기술원 1차 면접 (1회차 오전반)"})
+    res_am = optimize_schedule(
+        session_id="round_title_am_pm",
+        events=[hangang, kistep_am],
+        importance_scores={"HANGANG": 5, "KISTEP_IV": 5},
+        map_service=svc,
+    )
+    moved_am = next(e for e in res_am.plan_a.scheduled_events if e.event_id == "KISTEP_IV")
+    assert "오전반" not in moved_am.title
+    assert "(2회차 오후반)" in moved_am.title
+
+
+def test_audit_hardening_online_false_positives_refund_regex_and_point_event_labels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """감사 지적사항: 물리 기관명('한국인터넷진흥원') 오프라인 유지, 명시적 FIXED_EVENT 합격발표 보정, 환불 오탐 차단, 시점형 라벨 검증."""
+    from datetime import date
+    from main import generate_dday_briefing, generate_ics_output
+    from services.dday_briefing import extract_days_before_deadlines
+    from services.ics_builder import build_ics_output
+
+    # 1) '인터넷'이 들어간 실제 오프라인 기관 주소는 오프라인(is_online=False) 유지
+    kisa_exam = Event.model_validate(
+        {
+            "title": "한국인터넷진흥원 필기시험",
+            "start_time": "2026-12-20T10:00:00",
+            "end_time": "2026-12-20T12:00:00",
+            "location": "한국인터넷진흥원 본원 (서울 송파구 중대로 135)",
+        }
+    )
+    assert kisa_exam.is_online is False
+
+    # 2) LLM이 합격자 발표에 category='FIXED_EVENT', is_online=False를 강제로 넣어도 온라인 CHECKPOINT로 보정
+    forced_notice = Event.model_validate(
+        {
+            "title": "한강대 1단계 합격자 발표",
+            "category": "FIXED_EVENT",
+            "event_subtype": "interview",
+            "is_online": False,
+            "start_time": "2026-12-24T14:00:00",
+            "end_time": "2026-12-24T14:00:00",
+            "location": "입학처 홈페이지 개별 조회",
+        }
+    )
+    assert forced_notice.category == "CHECKPOINT"
+    assert forced_notice.event_subtype == "checkpoint"
+    assert forced_notice.is_online is True
+
+    # 3) '면접 스터디'는 meeting으로 분류되어 is_flexible=True가 강제 해제되지 않음
+    study = Event.model_validate(
+        {
+            "title": "면접 스터디",
+            "start_time": "2026-12-19T14:00:00",
+            "end_time": "2026-12-19T16:00:00",
+            "location": "강남역",
+            "is_flexible": True,
+        }
+    )
+    assert study.event_subtype == "meeting"
+    assert study.is_flexible is True
+
+    # 4) 환불 정규식 오탐 방지(퍼센트·전화번호·환불불가 문장) 및 슬래시 복합문 12/17 추출
+    assert extract_days_before_deadlines("취소 시 환불 수수료 1.5% 차감", date(2027, 1, 5)) == []
+    assert extract_days_before_deadlines("환불 문의 02-12-3456", date(2027, 2, 20)) == []
+    assert extract_days_before_deadlines("12/18부터 시험일까지 환불 불가", date(2026, 12, 20)) == []
+    slash_hits = extract_days_before_deadlines(
+        "12/18 이후 환불 불가 / 12/17 23:59까지 전액 환불",
+        date(2026, 12, 20),
+    )
+    assert any(d == date(2026, 12, 17) and t == "REFUND_DEADLINE" for d, t, _ in slash_hits)
+
+    # 5) ics_builder 마크다운 시점형 표기: 마감은 '18:00 마감', 발표(CHECKPOINT)는 '14:00' ('14:00-마감' 금지)
+    dl = Event(
+        event_id="DL_1",
+        title="원서접수 마감",
+        category="DEADLINE",
+        event_subtype="deadline",
+        is_online=True,
+        start_time="2026-12-14T18:00:00",
+        end_time="2026-12-14T18:00:00",
+    )
+    ics_out = build_ics_output(
+        session_id="label_chk",
+        plan_label="Plan A",
+        events=[dl, forced_notice],
+        embed_ics_in_markdown=False,
+    )
+    assert "12/14(월) 18:00 마감" in ics_out.markdown_summary
+    assert "18:00-마감" not in ics_out.markdown_summary
+    assert "12/24(목) 14:00 |" in ics_out.markdown_summary
+    assert "14:00-마감" not in ics_out.markdown_summary
+
+    # 6) generate_ics_output에서 default_origin 변경 시 세션에 영속 저장되어 다음 briefing에 유지
+    clear_all_sessions()
+    isolated_map = MapService(api_key="", odsay_api_key="", cache=TravelCache(":memory:"))
+    monkeypatch.setattr(map_api_module, "_DEFAULT_SERVICE", isolated_map)
+    from main import evaluate_conflicts, optimize_schedule_plan
+
+    base_ev = Event(
+        event_id="EX_1",
+        title="잠실 오전 시험",
+        category="FIXED_EVENT",
+        event_subtype="exam",
+        start_time="2026-12-20T09:00:00",
+        end_time="2026-12-20T11:00:00",
+        location="잠실 롯데월드타워",
+        importance_score=5,
+    )
+    d = evaluate_conflicts(events=[base_ev.model_dump(mode="json")], default_origin="강남역")
+    sid = d["session_id"]
+    optimize_schedule_plan(session_id=sid)
+    opt_changed = optimize_schedule_plan(session_id=sid, default_origin="잠실")
+    assert opt_changed["plan_diff"]["origin_changed"] is True
+    assert "기준 출발지 변경" in opt_changed["markdown_summary"]
+
+    generate_ics_output(plan_choice="Plan A", session_id=sid, default_origin="서울역")
+    brief_after = generate_dday_briefing(plan_choice="Plan A", session_id=sid)
+    assert brief_after["first_departure_origin"] == "서울역"
 
 
 def test_deadline_location_does_not_break_chain_and_optimize_reflects_origin_change(

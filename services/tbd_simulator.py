@@ -118,7 +118,7 @@ def _build_tbd_markdown(
     lines: list[str] = [
         f"## 미확정(TBD) 일정 스트레스 시뮬레이션 — {report_title}",
         (
-            f"- 추정 기간: **{window_start.isoformat()} ~ {window_end.isoformat()}** | "
+            f"- 추정 기간: **{window_start.isoformat()} - {window_end.isoformat()}** | "
             f"가정 장소: **{assumed_location}** | 가정 소요시간: **{assumed_duration_minutes}분**"
         ),
         f"- 종합 권고: {recommendation}",
@@ -138,7 +138,7 @@ def _build_tbd_markdown(
     for item in outcomes:
         slot_txt = (
             f"{item.date_str} {item.slot_label} "
-            f"({item.start_time.strftime('%H:%M')}~{item.end_time.strftime('%H:%M')})"
+            f"({item.start_time.strftime('%H:%M')}-{item.end_time.strftime('%H:%M')})"
         )
         score_txt = (
             f"{item.total_importance_score}점 (-{item.score_loss})"

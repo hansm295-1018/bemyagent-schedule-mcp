@@ -547,17 +547,22 @@ def _apply_option_to_event(event: Event, opt: TaskOption) -> Event:
     if opt.location is not None:
         updated.location = opt.location
     if opt.lever_type == "CHANGE_ROUND" and opt.slot_label:
+        short_tag = re.sub(r"\s*\(.*?\)", "", opt.slot_label).strip()
         new_round_match = re.search(r"(\d+\s*회차)", opt.slot_label)
-        if new_round_match and re.search(r"\d+\s*회차", updated.title):
-            updated.title = re.sub(r"\d+\s*회차", new_round_match.group(1), updated.title)
-        elif not re.search(r"\d+\s*회차", updated.title):
-            short_tag = (
-                new_round_match.group(1)
-                if new_round_match
-                else re.sub(r"\s*\(.*?\)", "", opt.slot_label).strip()
+        paren_round_re = re.compile(r"\([^)]*(?:\d+\s*회차|오전반?|오후반?)[^)]*\)")
+        if short_tag and paren_round_re.search(updated.title):
+            updated.title = paren_round_re.sub(f"({short_tag})", updated.title, count=1)
+        elif short_tag and re.search(r"\d+\s*회차(?:\s*(?:오전반?|오후반?))?", updated.title):
+            updated.title = re.sub(
+                r"\d+\s*회차(?:\s*(?:오전반?|오후반?))?",
+                short_tag,
+                updated.title,
+                count=1,
             )
-            if short_tag and short_tag not in updated.title:
-                updated.title = f"{updated.title} ({short_tag})"
+        else:
+            fallback_tag = short_tag or (new_round_match.group(1) if new_round_match else "")
+            if fallback_tag and fallback_tag not in updated.title:
+                updated.title = f"{updated.title} ({fallback_tag})"
         note_prefix = f"[회차 변경 적용: {opt.slot_label}]"
         updated.notes = f"{note_prefix} {updated.notes}".strip()
     elif opt.lever_type == "MOVE_FLEXIBLE_EVENT" and opt.start_time is not None:
